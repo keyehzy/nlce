@@ -11,3 +11,6 @@ RESULTS.md
 results.json
 fig_*.pdf
 fig_*.png
+
+# benchmark binary, rebuilt from bench/pt_bench.cpp
+bench/pt_bench
