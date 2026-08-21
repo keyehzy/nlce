@@ -65,3 +65,7 @@ Library tests use a toy observable, so what they check is the library's own
 bookkeeping rather than some model's perturbation theory. The physics is
 tested in the study, against Elstner & Monien's published coefficients, an
 exact Hellmann-Feynman identity, and bond/site cross-agreement.
+
+## License
+
+MIT -- see [LICENSE](LICENSE).
