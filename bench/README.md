@@ -113,11 +113,12 @@ Two consequences:
 Graph classes, which are the unit of work, grow about 3.1x per site and the
 ratio is still creeping up:
 
-| sites | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
-|---|---|---|---|---|---|---|---|---|
-| classes (cumulative) | 248 | 705 | 2 129 | 6 634 | ~21k | ~68k | ~225k | ~750k |
+| sites | 8 | 9 | 10 | 11 | 12 | 13 | 14 |
+|---|---|---|---|---|---|---|---|
+| classes (cumulative) | 248 | 705 | 2 129 | 6 634 | 21 425 | 70 563 | 236 927 |
 
-(measured through 11 sites, extrapolated at x3.1-3.3 beyond).  So an order-14
+(through 11 sites from `bench.classes`, beyond that from the C++ geometry
+below, which reproduces the Python build exactly).  So an order-14
 site run is roughly 525k classes at 15 sites plus ~225k below.  At the mean
 bond count, one class is ~80 s of setup plus 16 primes at ~9 s, call it
 ~230 s with the CSR resident and ~2-4x that matrix-free:
@@ -159,6 +160,110 @@ classifying 15-site clusters is a separate problem from the PT kernel, and at
 growing ~5x per site) will need attention of its own before the kernel speed
 matters.
 
+## Geometry
+
+The section above closes by saying geometry is a separate problem.  It is, and
+`geom_bench.cpp` measures it the same way: the site-cluster half of
+`geometry.py::_build` rewritten in C++, checked against the Python build entry
+by entry.
+
+    python -m bench.validate_geom 6 7 8 9 10 11
+    ./bench/geom_bench --size 13
+    c++ -O3 -std=c++17 bench/geom_bench.cpp -o bench/geom_bench
+
+Validation is stricter than for the PT kernel, because geometry has a failure
+mode that totals do not catch.  Certificates, cluster counts and class counts
+can all agree while the *vertex labelling* differs by a graph automorphism, and
+the pair table is then internally consistent but no longer matches the labels
+the PT kernel uses.  So sizes 6-10 are compared entry by entry -- every
+(displacement, certificate, a, b) key and its exact weight -- and size 11 by
+per-displacement checksums.  All agree.
+
+That check earned its keep: the first version compared canonical site keys as
+packed *bytes* where the Python compares signed coordinates, so a site at -1
+sorted as 255.  Cluster counts, class counts and every certificate came out
+right; only the entry-level comparison caught it.
+
+### Where the time goes
+
+Python, seconds, site clusters on the triangular lattice:
+
+| size | enumerate | classify | accp | total |
+|---|---|---|---|---|
+| 9 | 0.68 | 0.49 | 2.08 | 3.25 |
+| 10 | 3.69 | 2.46 | 12.24 | 18.39 |
+| 11 | 20.17 | 13.78 | 73.67 | 107.61 |
+
+C++, same phases:
+
+| size | enumerate | classify | accp | total | classes | accp entries | peak RSS |
+|---|---|---|---|---|---|---|---|
+| 11 | 1.50 | 1.33 | 0.54 | 3.4 | 6 634 | 1 357 499 | 0.09 GB |
+| 12 | 7.74 | 6.83 | 3.18 | 17.7 | 21 425 | 5 609 209 | 0.33 GB |
+| 13 | 41.46 | 35.38 | 18.04 | 94.9 | 70 563 | 23 157 769 | 1.11 GB |
+
+At size 11 that is **32x overall** -- but the phases are nothing like uniform:
+**13x** on enumeration, **10x** on canonical labelling, **136x** on the pair
+table.
+
+The pair table is lopsided for a reason worth knowing before porting anything.
+`_accumulate_pairs` calls `canon_disp` and `disp_orbit_size` once per ordered
+site pair, and both are pure functions of the displacement over a tiny domain:
+at 9 sites they are called 645k times on **165 distinct values**.  Memoising
+those two functions -- two dicts, no other change -- takes the Python build
+from 18.1 s to 9.9 s at size 10, a free **1.8x** with no C++ at all.  It does
+not change the conclusion below, but it is the cheapest thing on this page.
+
+Canonical labelling is the phase that gains least.  The home-grown
+individualisation-refinement code is already doing the algorithmically right
+thing, and 10x is about what a straight transcription buys; this is the one
+place where a dedicated library (nauty/traces) might be worth more than a port.
+
+Size 14 runs in 599 s of wall time and 4.06 GB, for 236 927 classes and
+95 748 735 pair entries.  The per-phase split is left out of the table above
+because it was measured before a fix to the benchmark's own phase attribution,
+which had been charging enumeration with the running classify and accp totals
+rather than the per-level deltas; the size 11-13 rows are post-fix, and their
+phase sums now agree with wall time to within 2%.
+
+### Memory is the real constraint
+
+Time is not what stops the Python geometry.  The measured growth is x5.9 per
+site, which puts size 15 near 35 CPU-hours in Python -- unpleasant, but it is a
+one-time cost amortised over the whole V/U sweep.  Memory is what stops it:
+
+| | bytes per accp entry | size 15 (~390M entries) |
+|---|---|---|
+| Python dicts | 506 (measured at size 11) | ~195 GB |
+| C++ `unordered_map` | ~42 (measured at size 14) | ~16 GB |
+| flat sorted array | 16 (key + weight) | ~6 GB |
+
+The Python build is not slow at size 15 so much as impossible: 506 bytes per
+entry is what a tuple key plus a `Fraction` value costs, and no amount of
+patience recovers a factor of 30 in footprint.  This is the argument for the
+port, and it is a different argument from the one for the PT kernel -- there
+the case was speed, here it is that the data structure has to shrink.
+
+### Verdict on geometry
+
+Worth porting, for memory rather than for speed, and with a different shape
+than the PT kernel:
+
+1. **Port `accp` first.**  It is 69% of the Python time, the largest 184x
+   gain, and the entire memory problem.  Store it as a flat sorted array of
+   (displacement, class, a, b) -> numerator, with the denominator held once per
+   displacement bucket, and it fits in ~6 GB at size 15.
+2. **Memoise the displacement helpers today**, in Python, whatever else
+   happens.  1.8x for two dicts.
+3. **Enumeration and labelling can wait.**  20x and 11x are worth having but
+   neither is a wall, and both keep working unchanged while `accp` moves.
+4. **Reconsider the labelling rather than transcribe it.**  It is the phase
+   that gains least from a port and the one with a mature library available.
+
+The entry-level validation should move across with the code: the labelling bug
+this benchmark hit is exactly the kind that survives every aggregate check and
+then quietly produces wrong H(r).
+
 ## Files
 
     clusters.py   benchmark clusters: densest by beam search, validated
@@ -169,3 +274,5 @@ matters.
     pt_bench.cpp  the recursion in C++ over fmpq, nmod, and multimodular
     validate.py   every backend against nlce.core.pt.gs_series
     run.py        the comparison table
+    geom_bench.cpp   site-cluster geometry in C++: enumerate, classify, accp
+    validate_geom.py geometry against geometry._build, entry by entry
