@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nlce"
+version = "1.0.0"
+description = "Linked-cluster series expansions, and a triangular Bose-Hubbard study built on them"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.20"]
+
+[project.optional-dependencies]
+figures = ["matplotlib>=3.5"]
+dev = ["pytest>=7", "matplotlib>=3.5"]
+
+[project.scripts]
+# the library: clusters and lattices, no model
+nlce = "nlce.cli:main"
+# the study: observables, runs and reports for the triangular Bose-Hubbard model
+tri-bh = "nlce_triangular.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src", "studies/triangular"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "studies/triangular/tests"]
+pythonpath = ["src", "studies/triangular"]
+# the full order-8 enumerations take minutes; run them with `pytest -m slow`
+addopts = "-m 'not slow'"
+markers = ["slow: long enumerations, excluded from the default run"]

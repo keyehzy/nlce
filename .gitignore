@@ -1,0 +1,13 @@
+# caches rebuild on demand; results are tracked with their study
+cache/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+# report output, regenerated from the stored runs
+RESULTS.md
+results.json
+fig_*.pdf
+fig_*.png
