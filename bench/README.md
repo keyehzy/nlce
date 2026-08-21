@@ -188,11 +188,15 @@ right; only the entry-level comparison caught it.
 
 Python, seconds, site clusters on the triangular lattice:
 
-| size | enumerate | classify | accp | total |
-|---|---|---|---|---|
-| 9 | 0.68 | 0.49 | 2.08 | 3.25 |
-| 10 | 3.69 | 2.46 | 12.24 | 18.39 |
-| 11 | 20.17 | 13.78 | 73.67 | 107.61 |
+| size | enumerate | classify | accp | total | total before memoisation |
+|---|---|---|---|---|---|
+| 9 | 0.67 | 0.49 | 0.64 | 1.80 | 3.25 |
+| 10 | 3.71 | 2.49 | 3.81 | 10.01 | 18.39 |
+| 11 | 19.82 | 13.25 | 23.32 | 56.39 | 107.61 |
+
+The last column is what the build cost before the displacement memoisation
+described below, which is now in `lattice.py`.  The rest of this section
+compares against the current, faster Python.
 
 C++, same phases:
 
@@ -202,17 +206,23 @@ C++, same phases:
 | 12 | 7.74 | 6.83 | 3.18 | 17.7 | 21 425 | 5 609 209 | 0.33 GB |
 | 13 | 41.46 | 35.38 | 18.04 | 94.9 | 70 563 | 23 157 769 | 1.11 GB |
 
-At size 11 that is **32x overall** -- but the phases are nothing like uniform:
-**13x** on enumeration, **10x** on canonical labelling, **136x** on the pair
+At size 11 that is **17x overall** -- but the phases are nothing like uniform:
+**13x** on enumeration, **10x** on canonical labelling, **43x** on the pair
 table.
 
-The pair table is lopsided for a reason worth knowing before porting anything.
-`_accumulate_pairs` calls `canon_disp` and `disp_orbit_size` once per ordered
-site pair, and both are pure functions of the displacement over a tiny domain:
-at 9 sites they are called 645k times on **165 distinct values**.  Memoising
-those two functions -- two dicts, no other change -- takes the Python build
-from 18.1 s to 9.9 s at size 10, a free **1.8x** with no C++ at all.  It does
-not change the conclusion below, but it is the cheapest thing on this page.
+The pair table was far more lopsided than that before the memoisation, and the
+reason is worth knowing before porting anything.  `_accumulate_pairs` calls
+`canon_disp` and `disp_orbit_size` once per ordered site pair, and both are
+pure functions of the displacement over a tiny domain: at 9 sites they were
+called 645k times on **165 distinct values**, and a size-11 build sees only 267
+distinct displacements in total.  Caching the orbit on the lattice took the
+build from 107.6 s to 56.4 s at size 11 -- a free **1.9x**, and 3.2x on the
+pair table alone -- which is why the C++ margin there is now 43x rather than
+the 136x measured against the unmemoised code.
+
+The lesson generalises: measure the Python against its own best version before
+reading a speedup as an argument for porting.  Half of what looked like a case
+for C++ here was one dict.
 
 Canonical labelling is the phase that gains least.  The home-grown
 individualisation-refinement code is already doing the algorithmically right
@@ -228,8 +238,8 @@ phase sums now agree with wall time to within 2%.
 
 ### Memory is the real constraint
 
-Time is not what stops the Python geometry.  The measured growth is x5.9 per
-site, which puts size 15 near 35 CPU-hours in Python -- unpleasant, but it is a
+Time is not what stops the Python geometry.  The measured growth is x5.6 per
+site, which puts size 15 near 20 CPU-hours in Python -- unpleasant, but it is a
 one-time cost amortised over the whole V/U sweep.  Memory is what stops it:
 
 | | bytes per accp entry | size 15 (~390M entries) |
@@ -249,13 +259,14 @@ the case was speed, here it is that the data structure has to shrink.
 Worth porting, for memory rather than for speed, and with a different shape
 than the PT kernel:
 
-1. **Port `accp` first.**  It is 69% of the Python time, the largest 184x
-   gain, and the entire memory problem.  Store it as a flat sorted array of
-   (displacement, class, a, b) -> numerator, with the denominator held once per
-   displacement bucket, and it fits in ~6 GB at size 15.
-2. **Memoise the displacement helpers today**, in Python, whatever else
-   happens.  1.8x for two dicts.
-3. **Enumeration and labelling can wait.**  20x and 11x are worth having but
+1. **Port `accp` first.**  It carries the entire memory problem and still the
+   largest speed gain (43x) even after the memoisation.  Store it as a flat
+   sorted array of (displacement, class, a, b) -> numerator, with the
+   denominator held once per displacement bucket, and it fits in ~6 GB at
+   size 15.
+2. **The displacement memoisation is already in `lattice.py`.**  It was the
+   cheapest 1.9x available and it costs 267 cached tuples.
+3. **Enumeration and labelling can wait.**  13x and 10x are worth having but
    neither is a wall, and both keep working unchanged while `accp` moves.
 4. **Reconsider the labelling rather than transcribe it.**  It is the phase
    that gains least from a port and the one with a mature library available.

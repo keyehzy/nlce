@@ -25,6 +25,7 @@ class Lattice:
         self.pointgroup = pointgroup    # list of 2x2 integer matrices (a,b,c,d)
         self.e1 = e1
         self.e2 = e2
+        self._disp_orbits = {}          # displacement -> (representative, size)
 
     def neighbours(self, s):
         a, b = s
@@ -393,14 +394,30 @@ def iter_site_clusters(lat, smax):
 # displacements modulo the point group
 # --------------------------------------------------------------------------
 
+def _disp_orbit(lat, d):
+    """(representative, size) of the point-group orbit of the displacement `d`.
+
+    Cached on the lattice.  Both figures are pure functions of `d` over a
+    domain no wider than the cluster diameter, while the geometry build asks
+    for them once per *ordered site pair* -- hundreds of thousands of calls
+    over a couple of hundred distinct displacements for a run of any size --
+    so recomputing the orbit each time dominates the pair table.
+    """
+    got = lat._disp_orbits.get(d)
+    if got is None:
+        img = {_apply(m, d) for m in lat.pointgroup}
+        got = lat._disp_orbits[d] = (min(img), len(img))
+    return got
+
+
 def canon_disp(lat, d):
     """Representative of the point-group orbit of the displacement `d`."""
-    return min(_apply(m, d) for m in lat.pointgroup)
+    return _disp_orbit(lat, d)[0]
 
 
 def disp_orbit_size(lat, d):
     """Number of distinct displacements in the point-group orbit of `d`."""
-    return len({_apply(m, d) for m in lat.pointgroup})
+    return _disp_orbit(lat, d)[1]
 
 
 def apply_point_op(m, s):
