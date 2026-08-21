@@ -177,7 +177,13 @@ def max_bits(vec):
 
 
 def reference(nv, edges, order, v):
-    """The library's own gs_series, for cross-checking."""
+    """The library's own gs_series, for cross-checking.
+
+    Since the kernel was ported this is the library's compiled multimodular
+    solve rather than a Python recursion, so it is no longer an independent
+    check on its own; `gs_profile` over Fraction is the independent one, and
+    `tests/reference_pt.py` is what the library itself is validated against.
+    """
     return Cluster(nv, edges, v=Fraction(v)).gs_series(order)
 
 

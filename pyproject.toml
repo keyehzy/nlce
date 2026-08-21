@@ -28,14 +28,9 @@ tri-bh = "nlce_triangular.cli:main"
 [tool.setuptools.packages.find]
 where = ["src", "studies/triangular"]
 
-# the PT kernel is compiled on demand by `nlce build-kernel`, not at install
-# time, so the source has to travel with the package
-[tool.setuptools.package-data]
-"nlce.core" = ["ptkernel/*.cpp"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests", "studies/triangular/tests"]
-pythonpath = ["src", "studies/triangular"]
+pythonpath = ["src", "studies/triangular", "tests"]
 # the full order-8 enumerations take minutes; run them with `pytest -m slow`
 addopts = "-m 'not slow'"
 markers = ["slow: long enumerations, excluded from the default run"]

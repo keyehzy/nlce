@@ -1,21 +1,22 @@
 // Multimodular Mott ground-state perturbation theory for one cluster.
 //
-// The same Rayleigh-Schroedinger recursion as `nlce.core.pt.Cluster.gs_series`,
-// solved modulo a sequence of word-sized primes and lifted back to Q by CRT and
-// rational reconstruction.  Exact rational arithmetic is the whole cost of the
-// Python version: the coefficients grow to hundreds of bits while every state
-// amplitude is a Fraction, and the resolvent divides exactly once per state per
-// order.  Modulo p the resolvent denominators are inverted once per prime and
-// every amplitude is a machine word.
+// This is how `nlce.core.pt.Cluster.gs_series` is computed.  The recursion is
+// Rayleigh-Schroedinger in the similarity-transformed occupation basis, and its
+// coefficients are rationals whose numerators reach hundreds of bits by order
+// 14; carrying them exactly through every state amplitude, as the reference
+// implementation in the tests does, is what made the expansion unaffordable.
+// Here the recursion runs modulo a sequence of word-sized primes -- machine
+// arithmetic throughout, resolvent denominators inverted once per prime instead
+// of divided per state -- and the exact rationals are recovered at the end by
+// CRT and rational reconstruction.
 //
-// The series is a rational function of v = V/U with integer-bounded numerator
-// and denominator, so a large enough product of primes determines it; the run
-// stops as soon as two successive moduli reconstruct the same series.
-//
-// Built by nlce.core.ptfast, which is also the only intended caller:
-//
-//     c++ -O3 -std=c++17 -shared -fPIC pt_kernel.cpp -o libnlce_pt.so \
-//         $(pkg-config --cflags --libs flint)
+// The series is a rational function of v = V/U, so a large enough product of
+// primes determines it.  The run stops when two successive moduli reconstruct
+// the same series, and fails if it runs out of primes first: an unconfirmed
+// reconstruction is not an answer.
+
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
 
 #include <flint/flint.h>
 #include <flint/fmpq.h>
@@ -33,8 +34,6 @@
 #include <vector>
 
 #define NLCE_PT_OK 0
-#define NLCE_PT_EINVAL -1
-#define NLCE_PT_ETOOBIG -2
 #define NLCE_PT_EDEGENERATE -3
 #define NLCE_PT_ENOCONVERGE -4
 #define NLCE_PT_EMEMORY -5
@@ -371,46 +370,24 @@ static bool solve_prime(const Cluster &cl, const Basis &b, const Hops *h,
 }
 
 // ---------------------------------------------------------------------------
-// C entry point
+// the multimodular run
 // ---------------------------------------------------------------------------
 
-extern "C" {
+struct Options {
+    int mode = 0;                  // 0 auto, 1 CSR, 2 matrix-free
+    int prime_bits = 61;
+    int max_primes = 1024;
+    double csr_budget_gb = 4.0;
+};
 
-const char *nlce_pt_version(void) { return "1"; }
+struct Report {
+    int64_t primes = 0, bad_primes = 0, states = 0, mode = 0, hop_entries = 0;
+    int64_t setup_us = 0, solve_us = 0, where = 0;
+};
 
-void nlce_pt_free(char *p) { free(p); }
-
-// mode: 0 auto, 1 CSR, 2 matrix-free.
-// stats (>= 8 entries, may be null): primes used, primes rejected, basis
-// states, mode used, hop entries, setup us, solve us, offending state.
-int nlce_pt_gs_series(int L, int nbonds, const int32_t *bonds, int order,
-                      int64_t va, int64_t vb, int mode, int prime_bits,
-                      int max_primes, double csr_budget_gb, char **out,
-                      int64_t *stats) {
-    if (stats)
-        for (int i = 0; i < 8; i++) stats[i] = 0;
-    if (!out) return NLCE_PT_EINVAL;
-    *out = nullptr;
-    if (L < 1 || nbonds < 0 || order < 0 || !bonds) return NLCE_PT_EINVAL;
-    if (vb == 0 || max_primes < 1) return NLCE_PT_EINVAL;
-    if (prime_bits < 3 || prime_bits > 62) return NLCE_PT_EINVAL;
-    if (mode < 0 || mode > 2) return NLCE_PT_EINVAL;
-    // e_int <= 105 and |e_bond| <= 196 * nbonds at L = 15, so this keeps the
-    // exact denominator test below inside int64
-    if (va > (int64_t(1) << 40) || va < -(int64_t(1) << 40) ||
-        vb > (int64_t(1) << 40) || vb < -(int64_t(1) << 40))
-        return NLCE_PT_EINVAL;
-    if (L > NLCE_PT_MAX_SITES) return NLCE_PT_ETOOBIG;
-
-    Cluster cl;
-    cl.L = L;
-    for (int e = 0; e < nbonds; e++) {
-        int i = bonds[2 * e], j = bonds[2 * e + 1];
-        if (i < 0 || j < 0 || i >= L || j >= L || i == j) return NLCE_PT_EINVAL;
-        cl.bonds.push_back({i < j ? i : j, i < j ? j : i});
-    }
-    if (vb < 0) { va = -va; vb = -vb; }
-
+static int run_gs_series(const Cluster &cl, int order, int64_t va, int64_t vb,
+                         const Options &opt, std::vector<std::string> &out,
+                         Report &rep) {
     int64_t t0 = now_us();
     Basis b;
     int err = build_basis(cl, order, b);
@@ -418,30 +395,23 @@ int nlce_pt_gs_series(int L, int nbonds, const int32_t *bonds, int order,
     Diag dg;
     build_diag(cl, b, dg);
 
-    int64_t where = 0;
-    err = check_degenerate(dg, va, vb, b.states.size(), &where);
-    if (err != NLCE_PT_OK) {
-        if (stats) stats[7] = where;
-        return err;
-    }
+    err = check_degenerate(dg, va, vb, b.states.size(), &rep.where);
+    if (err != NLCE_PT_OK) return err;
 
     uint32_t rows = hop_rows(b, order);
     uint64_t nhops = count_hops(cl, b, rows);
     // 12 bytes per CSR entry plus the row pointers; matrix-free trades that for
     // an O(L) rank evaluation per entry on every prime
     double csr_gb = (double(nhops) * 12 + double(rows) * 8) / 1e9;
-    bool use_csr = (mode == 1) || (mode == 0 && csr_gb <= csr_budget_gb);
+    bool use_csr = (opt.mode == 1) ||
+                   (opt.mode == 0 && csr_gb <= opt.csr_budget_gb);
 
     Hops h;
     if (use_csr) build_hops(cl, b, rows, h);
-    int64_t t_setup = now_us() - t0;
-
-    if (stats) {
-        stats[2] = int64_t(b.states.size());
-        stats[3] = use_csr ? 1 : 2;
-        stats[4] = use_csr ? int64_t(nhops) : 0;
-        stats[5] = t_setup;
-    }
+    rep.setup_us = now_us() - t0;
+    rep.states = int64_t(b.states.size());
+    rep.mode = use_csr ? 1 : 2;
+    rep.hop_entries = use_csr ? int64_t(nhops) : 0;
 
     int64_t t1 = now_us();
     fmpz *resid = _fmpz_vec_init(order + 1);
@@ -452,8 +422,8 @@ int nlce_pt_gs_series(int L, int nbonds, const int32_t *bonds, int order,
 
     int used = 0, bad = 0;
     bool have_prev = false, done = false;
-    ulong p = UWORD(1) << (prime_bits - 1);
-    for (int tries = 0; tries < max_primes && !done; tries++) {
+    ulong p = UWORD(1) << (opt.prime_bits - 1);
+    for (int tries = 0; tries < opt.max_primes && !done; tries++) {
         p = n_nextprime(p, 1);
         std::vector<ulong> E;
         if (!solve_prime(cl, b, use_csr ? &h : nullptr, dg, va, vb, order, p, E)) {
@@ -491,35 +461,163 @@ int nlce_pt_gs_series(int L, int nbonds, const int32_t *bonds, int order,
         }
     }
 
-    int rc = NLCE_PT_OK;
+    // Never fall back to the last reconstruction that merely succeeded: without
+    // the agreement test it is not an answer, and returning it would corrupt
+    // silently rather than fail.
     if (done) {
-        // Never fall back to the last reconstruction that merely succeeded:
-        // without the agreement test it is not an answer, and returning it
-        // would corrupt silently rather than fail.
-        std::string txt;
+        out.clear();
         for (int k = 0; k <= order; k++) {
             char *s = fmpq_get_str(nullptr, 10, cur + k);
-            txt += s;
-            txt += '\n';
+            out.push_back(s);
             flint_free(s);
         }
-        *out = (char *)malloc(txt.size() + 1);
-        if (*out) memcpy(*out, txt.c_str(), txt.size() + 1);
-        else rc = NLCE_PT_EMEMORY;
-    } else {
-        rc = NLCE_PT_ENOCONVERGE;
     }
+    rep.primes = used;
+    rep.bad_primes = bad;
+    rep.solve_us = now_us() - t1;
 
-    if (stats) {
-        stats[0] = used;
-        stats[1] = bad;
-        stats[6] = now_us() - t1;
-    }
     _fmpq_vec_clear(prev, order + 1);
     _fmpq_vec_clear(cur, order + 1);
     _fmpz_vec_clear(resid, order + 1);
     fmpz_clear(M);
-    return rc;
+    return done ? NLCE_PT_OK : NLCE_PT_ENOCONVERGE;
 }
 
-}  // extern "C"
+// ---------------------------------------------------------------------------
+// Python glue
+// ---------------------------------------------------------------------------
+
+PyDoc_STRVAR(gs_series_doc,
+"gs_series(L, bonds, order, va, vb, mode=0, prime_bits=61, max_primes=1024,\n"
+"          csr_budget_gb=4.0) -> (coefficients, report)\n"
+"\n"
+"Mott ground-state series of one cluster at v = va/vb.  `bonds` is a flat\n"
+"sequence of 2*nbonds site indices.  Coefficients come back as decimal\n"
+"'num/den' strings for `fractions.Fraction`; `report` is a dict of what the\n"
+"run cost.  Wrapped by nlce.core.ptkernel, which is the intended caller.");
+
+static PyObject *py_gs_series(PyObject *self, PyObject *args, PyObject *kwds) {
+    int L, order;
+    PyObject *bonds_obj;
+    long long va, vb;
+    Options opt;
+    static const char *kwlist[] = {"L", "bonds", "order", "va", "vb", "mode",
+                                   "prime_bits", "max_primes", "csr_budget_gb",
+                                   nullptr};
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "iOiLL|iiid", (char **)kwlist, &L, &bonds_obj, &order,
+            &va, &vb, &opt.mode, &opt.prime_bits, &opt.max_primes,
+            &opt.csr_budget_gb))
+        return nullptr;
+
+    if (L < 1) return PyErr_Format(PyExc_ValueError, "L must be positive");
+    if (L > NLCE_PT_MAX_SITES)
+        return PyErr_Format(PyExc_ValueError,
+                            "cluster has %d sites; the kernel packs occupations "
+                            "four bits per site and handles at most %d",
+                            L, NLCE_PT_MAX_SITES);
+    if (order < 0) return PyErr_Format(PyExc_ValueError, "order must be >= 0");
+    if (vb == 0) return PyErr_Format(PyExc_ValueError, "v has zero denominator");
+    if (opt.mode < 0 || opt.mode > 2)
+        return PyErr_Format(PyExc_ValueError, "mode must be 0, 1 or 2");
+    if (opt.prime_bits < 3 || opt.prime_bits > 62)
+        return PyErr_Format(PyExc_ValueError, "prime_bits must be in [3, 62]");
+    if (opt.max_primes < 1)
+        return PyErr_Format(PyExc_ValueError, "max_primes must be positive");
+    // e_int <= 105 and |e_bond| <= 196 * nbonds at L = 15, so this keeps the
+    // exact denominator test inside int64
+    if (va > (1LL << 40) || va < -(1LL << 40) ||
+        vb > (1LL << 40) || vb < -(1LL << 40))
+        return PyErr_Format(PyExc_ValueError, "|v| numerator and denominator "
+                                              "must be below 2^40");
+
+    PyObject *seq = PySequence_Fast(bonds_obj, "bonds must be a sequence");
+    if (!seq) return nullptr;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    if (n % 2) {
+        Py_DECREF(seq);
+        return PyErr_Format(PyExc_ValueError, "bonds must be flat pairs");
+    }
+    Cluster cl;
+    cl.L = L;
+    for (Py_ssize_t e = 0; e < n; e += 2) {
+        long i = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, e));
+        long j = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, e + 1));
+        if (PyErr_Occurred()) { Py_DECREF(seq); return nullptr; }
+        if (i < 0 || j < 0 || i >= L || j >= L || i == j) {
+            Py_DECREF(seq);
+            return PyErr_Format(PyExc_ValueError, "bad bond (%ld, %ld)", i, j);
+        }
+        cl.bonds.push_back({int(i < j ? i : j), int(i < j ? j : i)});
+    }
+    Py_DECREF(seq);
+    if (vb < 0) { va = -va; vb = -vb; }
+
+    std::vector<std::string> coeffs;
+    Report rep;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = run_gs_series(cl, order, va, vb, opt, coeffs, rep);
+    Py_END_ALLOW_THREADS
+
+    switch (rc) {
+    case NLCE_PT_OK:
+        break;
+    case NLCE_PT_EDEGENERATE:
+        return PyErr_Format(PyExc_ZeroDivisionError,
+                            "degenerate denominator for basis state %lld at "
+                            "v=%lld/%lld", (long long)rep.where, va, vb);
+    case NLCE_PT_ENOCONVERGE:
+        return PyErr_Format(PyExc_RuntimeError,
+                            "rational reconstruction did not converge in %d "
+                            "primes (%lld rejected)",
+                            opt.max_primes, (long long)rep.bad_primes);
+    case NLCE_PT_EOVERFLOW:
+        return PyErr_Format(PyExc_RuntimeError,
+                            "site occupation overflowed the 4-bit packing");
+    default:
+        return PyErr_NoMemory();
+    }
+
+    PyObject *lst = PyList_New(Py_ssize_t(coeffs.size()));
+    if (!lst) return nullptr;
+    for (size_t k = 0; k < coeffs.size(); k++) {
+        PyObject *s = PyUnicode_FromString(coeffs[k].c_str());
+        if (!s) { Py_DECREF(lst); return nullptr; }
+        PyList_SET_ITEM(lst, Py_ssize_t(k), s);
+    }
+    PyObject *info = Py_BuildValue(
+        "{s:L,s:L,s:L,s:s,s:L,s:d,s:d}",
+        "primes", (long long)rep.primes,
+        "bad_primes", (long long)rep.bad_primes,
+        "states", (long long)rep.states,
+        "hops", rep.mode == 1 ? "csr" : "matrix-free",
+        "hop_entries", (long long)rep.hop_entries,
+        "setup", double(rep.setup_us) / 1e6,
+        "solve", double(rep.solve_us) / 1e6);
+    if (!info) { Py_DECREF(lst); return nullptr; }
+    return Py_BuildValue("(NN)", lst, info);
+}
+
+static PyMethodDef methods[] = {
+    {"gs_series", (PyCFunction)py_gs_series, METH_VARARGS | METH_KEYWORDS,
+     gs_series_doc},
+    {nullptr, nullptr, 0, nullptr},
+};
+
+static struct PyModuleDef moduledef = {
+    PyModuleDef_HEAD_INIT, "nlce.core._ptkernel",
+    "Multimodular perturbation-theory kernel (FLINT).", -1, methods,
+    nullptr, nullptr, nullptr, nullptr,
+};
+
+PyMODINIT_FUNC PyInit__ptkernel(void) {
+    PyObject *m = PyModule_Create(&moduledef);
+    if (!m) return nullptr;
+    if (PyModule_AddIntConstant(m, "MAX_SITES", NLCE_PT_MAX_SITES) < 0 ||
+        PyModule_AddStringConstant(m, "flint_version", FLINT_VERSION) < 0) {
+        Py_DECREF(m);
+        return nullptr;
+    }
+    return m;
+}

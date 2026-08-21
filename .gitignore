@@ -12,9 +12,8 @@ results.json
 fig_*.pdf
 fig_*.png
 
-# PT kernel, rebuilt with `nlce build-kernel`
-libnlce_pt.so
-libnlce_pt.dylib
+# compiled PT kernel, rebuilt by pip
+*.so
 
 # benchmark binary, rebuilt from bench/pt_bench.cpp
 bench/pt_bench

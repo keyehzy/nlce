@@ -6,8 +6,6 @@ particular model:
     nlce enumerate tri 9              # class counts per order, bond clusters
     nlce enumerate tri 11 --kind site
     nlce cache-path                   # where caches are being written
-    nlce build-kernel                 # compile the C++ PT kernel
-    nlce kernel-info                  # whether it is built, and where
 
 Studies bring their own command for running and reporting their observables;
 see `tri-bh` in studies/triangular.
@@ -18,7 +16,6 @@ import os
 import sys
 import time
 
-from nlce.core import ptfast
 from nlce.core.lattice import CHAIN, SQUARE, TRIANGULAR
 from nlce.expansion import cache
 from nlce.expansion.clusters import KINDS
@@ -44,17 +41,6 @@ def cmd_cache_path(a):
     print(cache.cache_dir())
 
 
-def cmd_build_kernel(a):
-    path = ptfast.build(dest=a.output, verbose=a.verbose)
-    print("built %s" % path)
-    ptfast.reset()
-    print(ptfast.info())
-
-
-def cmd_kernel_info(a):
-    print(ptfast.info())
-
-
 def build_parser():
     p = argparse.ArgumentParser(
         prog="nlce", description=__doc__,
@@ -69,14 +55,6 @@ def build_parser():
 
     c = sub.add_parser("cache-path", help="show the active cache directory")
     c.set_defaults(func=cmd_cache_path)
-
-    b = sub.add_parser("build-kernel", help="compile the C++ PT kernel")
-    b.add_argument("--output", help="where to write the library")
-    b.add_argument("--verbose", action="store_true", help="show the compiler")
-    b.set_defaults(func=cmd_build_kernel)
-
-    k = sub.add_parser("kernel-info", help="report the PT kernel state")
-    k.set_defaults(func=cmd_kernel_info)
     return p
 
 

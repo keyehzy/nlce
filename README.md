@@ -13,7 +13,14 @@ own data and command.
 
 ## Install
 
+FLINT is a build requirement: the perturbation-theory kernel is a compiled
+extension, and nothing in the library computes the ground-state series without
+it.
+
+    brew install flint            # or: apt install libflint-dev
     pip install -e ".[dev]"
+
+Set `FLINT_DIR` if it lives somewhere pkg-config will not find.
 
 Two commands land on your path:
 
@@ -48,29 +55,25 @@ Environment: `NLCE_CACHE` (geometry and per-class PT caches, default
 `NLCE_CHECKPOINT_EVERY`, `NLCE_REQUIRE_GEOMETRY`. The older `LCE_*` spellings
 are still honoured.
 
-### The optional PT kernel
+### The PT kernel
 
 The Mott ground-state series is exact rational arithmetic, and past about
-eleven sites that is what the run costs: the coefficients reach hundreds of
-bits and every state amplitude carries them. `nlce/core/ptkernel/` is the same
-recursion in C++, solved modulo a sequence of word-sized primes and lifted back
-to Q by CRT and rational reconstruction -- roughly 150x faster at eleven sites,
-returning the identical Fractions.
+eleven sites that is the entire cost of a run: the coefficients reach hundreds
+of bits and every state amplitude carries them. `nlce/core/_ptkernel.cpp` runs
+the same recursion modulo a sequence of word-sized primes and lifts the result
+back to Q by CRT and rational reconstruction -- ~150x faster at eleven sites,
+for the identical Fractions.
 
-    nlce build-kernel     # needs FLINT and a C++ compiler
-    nlce kernel-info
+It is a compiled extension, built at install time, and there is no fallback:
+`Cluster.gs_series` is the kernel. The Python recursion it replaced is a
+reference implementation now, in `tests/reference_pt.py`, where its only job is
+to say what the right answer is.
 
-It is not built at install time and nothing requires it: `Cluster.gs_series`
-uses it when it is there and runs the Python recursion when it is not. Set
-`NLCE_PT_BACKEND=cpp` to make a missing kernel an error instead -- a long run
-that quietly took the slow path is worse than one that refuses to start --
-or `python` to ignore it. `NLCE_PT_CSR_GB` (default 4) caps the stored hop
-graph, above which the solve regenerates it per prime instead.
-
-Clusters of more than 15 sites, or with a truncated `nmax`, fall back to
-Python: occupations are packed four bits per site, which at unit filling is
-exactly the limit the packing allows. `bench/README.md` has the measurements
-the design came from.
+Clusters are limited to 15 sites, which is what four-bit occupations allow and
+what an order-14 site expansion needs; past that the kernel raises rather than
+truncating. `NLCE_PT_CSR_GB` (default 4) caps the stored hop graph, above which
+the solve regenerates it per prime instead. `bench/README.md` has the
+measurements the design came from.
 
 ## The study
 
