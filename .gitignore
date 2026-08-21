@@ -12,6 +12,10 @@ results.json
 fig_*.pdf
 fig_*.png
 
+# PT kernel, rebuilt with `nlce build-kernel`
+libnlce_pt.so
+libnlce_pt.dylib
+
 # benchmark binary, rebuilt from bench/pt_bench.cpp
 bench/pt_bench
 bench/geom_bench

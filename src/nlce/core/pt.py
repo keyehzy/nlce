@@ -27,6 +27,8 @@ so the effective Hamiltonians are unchanged as well.
 
 from fractions import Fraction as F
 
+from nlce.core import ptfast
+
 ZERO = F(0)
 
 
@@ -143,7 +145,14 @@ class Cluster:
 
         `extra` is an optional list of (parameter_degree, weights) describing
         additional perturbations; see gs_series_multi for the general case.
+
+        Evaluated by the multimodular C++ kernel when one is built and the
+        cluster is within its range; the result is the same list of Fractions
+        either way.  See `nlce.core.ptfast`.
         """
+        fast = ptfast.try_gs_series(self, order)
+        if fast is not None:
+            return fast
         return self.gs_series_multi(order, [])[()]
 
     def gs_series_multi(self, order, extras, maxdeg=None):

@@ -28,6 +28,11 @@ tri-bh = "nlce_triangular.cli:main"
 [tool.setuptools.packages.find]
 where = ["src", "studies/triangular"]
 
+# the PT kernel is compiled on demand by `nlce build-kernel`, not at install
+# time, so the source has to travel with the package
+[tool.setuptools.package-data]
+"nlce.core" = ["ptkernel/*.cpp"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests", "studies/triangular/tests"]
 pythonpath = ["src", "studies/triangular"]

@@ -48,6 +48,30 @@ Environment: `NLCE_CACHE` (geometry and per-class PT caches, default
 `NLCE_CHECKPOINT_EVERY`, `NLCE_REQUIRE_GEOMETRY`. The older `LCE_*` spellings
 are still honoured.
 
+### The optional PT kernel
+
+The Mott ground-state series is exact rational arithmetic, and past about
+eleven sites that is what the run costs: the coefficients reach hundreds of
+bits and every state amplitude carries them. `nlce/core/ptkernel/` is the same
+recursion in C++, solved modulo a sequence of word-sized primes and lifted back
+to Q by CRT and rational reconstruction -- roughly 150x faster at eleven sites,
+returning the identical Fractions.
+
+    nlce build-kernel     # needs FLINT and a C++ compiler
+    nlce kernel-info
+
+It is not built at install time and nothing requires it: `Cluster.gs_series`
+uses it when it is there and runs the Python recursion when it is not. Set
+`NLCE_PT_BACKEND=cpp` to make a missing kernel an error instead -- a long run
+that quietly took the slow path is worse than one that refuses to start --
+or `python` to ignore it. `NLCE_PT_CSR_GB` (default 4) caps the stored hop
+graph, above which the solve regenerates it per prime instead.
+
+Clusters of more than 15 sites, or with a truncated `nmax`, fall back to
+Python: occupations are packed four bits per site, which at unit filling is
+exactly the limit the packing allows. `bench/README.md` has the measurements
+the design came from.
+
 ## The study
 
 See [studies/triangular/README.md](studies/triangular/README.md). In short:
