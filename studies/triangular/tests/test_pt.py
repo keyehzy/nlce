@@ -82,3 +82,27 @@ def test_series_helpers_are_inverse():
     a = [F(1), F(2), F(-3), F(5)]
     prod = series_mul(a, series_inverse(a, 3), 3)
     assert prod == [F(1), F(0), F(0), F(0)]
+
+
+# --------------------------------------------------------------- caching ----
+
+def test_gs_series_cache_extends_to_a_longer_order():
+    """The memo must not hand back a short series when more was asked for."""
+    from nlce_triangular.pt import Cluster
+    cl = chain(2)
+    cl.gs_series(2)
+    assert cl.gs_series(6) == Cluster(3, [(0, 1), (1, 2)]).gs_series(6)
+
+
+def test_gs_series_cache_is_per_cluster():
+    """Two clusters must not share a ground-state series."""
+    assert chain(1).gs_series(4) != chain(2).gs_series(4)
+
+
+def test_e0_memo_agrees_with_a_fresh_computation():
+    from nlce_triangular.pt import Cluster
+    cl = Cluster(3, [(0, 1), (1, 2)], v=F(1, 5))
+    for st in ((1, 1, 1), (2, 0, 1), (0, 3, 0), (2, 1, 0)):
+        want = cl._e0(st)
+        assert cl.e0(st) == want            # first call fills the memo
+        assert cl.e0(st) == want            # second reads it

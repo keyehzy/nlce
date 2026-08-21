@@ -118,9 +118,21 @@ class Cluster:
         self.v = F(v)
         self.nmax = nmax
         self._space = None
+        #: memo for `e0`, which the resolvent asks for once per state per order
+        #: while building the reference eigenvector series
+        self._e0cache = {}
+        #: (order, series) for `gs_series`, which `heff_series` subtracts from
+        #: its diagonal in each sector
+        self._gs = None
 
     # ---------------- diagonal energy -------------------------------------
     def e0(self, st):
+        e = self._e0cache.get(st)
+        if e is None:
+            e = self._e0cache[st] = self._e0(st)
+        return e
+
+    def _e0(self, st):
         e = F(0)
         for n in st:
             if n > 1:
@@ -207,8 +219,14 @@ class Cluster:
 
         `extra` is an optional list of (parameter_degree, weights) describing
         additional perturbations; see gs_series_multi for the general case.
+
+        Cached on the cluster: `heff_series` subtracts this from its diagonal
+        in each sector, so a kernel that wants E and both effective
+        Hamiltonians asks for the same recursion three times.
         """
-        return self.gs_series_multi(order, [])[()]
+        if self._gs is None or self._gs[0] < order:
+            self._gs = (order, self.gs_series_multi(order, [])[()])
+        return self._gs[1][:order + 1]
 
     @property
     def space(self):

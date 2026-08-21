@@ -101,8 +101,10 @@ def run(obs, kind, size, v=0, lat=None, order=None, nproc=None, verbose=True):
                                  chunksize=obs.chunksize,
                                  report_every=obs.report_every, t0=t0)
 
+    subs = geometry.subtractions(kind, size, lat, obs.classifier, keys,
+                                 obs.shape.needs_vmap, verbose=verbose)
     weights = cumulant.cumulants(kind, keys, raw, order, obs.shape,
-                                 obs.classifier)
+                                 obs.classifier, subs=subs)
 
     payload = obs.assemble(kind, lat, geo, weights, order)
     if verbose:
@@ -125,5 +127,10 @@ def build_geometry(obs, kind, size, lat, verbose=True):
     """
     if isinstance(kind, str):
         kind = KINDS[kind]
-    return geometry.geometry(kind, size, lat, obs.classifier,
-                             pairs=obs.needs_pairs, verbose=verbose)
+    geo = geometry.geometry(kind, size, lat, obs.classifier,
+                            pairs=obs.needs_pairs, verbose=verbose)
+    # the subtraction table is geometry too, and the run needs it: building it
+    # here is what lets the tasks set NLCE_REQUIRE_GEOMETRY and never race
+    geometry.subtractions(kind, size, lat, obs.classifier, geo["keys"],
+                          obs.shape.needs_vmap, verbose=verbose)
+    return geo

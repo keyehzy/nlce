@@ -252,6 +252,87 @@ def test_cumulants_run_smallest_first(isolated):
     assert set(w) == set(geo["keys"])
 
 
+# ------------------------------------------------- cached subtraction table ----
+
+def test_cached_table_reproduces_the_on_the_fly_subtraction(isolated):
+    """The table is an optimisation, so it must change nothing at all."""
+    geo = geometry.geometry(BOND, 4, TRIANGULAR, PLAIN, pairs=False,
+                            verbose=False)
+    keys = geo["keys"]
+    raw = compute_classes(TOY.kernel, keys, 4, F(0),
+                          str(isolated / "pt.pkl"), nproc=1, verbose=False)
+    shape = SeriesShape()
+    subs = geometry.subtractions(BOND, 4, TRIANGULAR, PLAIN, keys,
+                                 shape.needs_vmap, verbose=False)
+    assert (cumulants(BOND, keys, raw, 4, shape, PLAIN)
+            == cumulants(BOND, keys, raw, 4, shape, PLAIN, subs=subs))
+
+
+def test_cached_table_reproduces_it_for_a_pair_resolved_shape(isolated):
+    """The vmap variant carries a correspondence, not just a count."""
+    from nlce.core.graphs import edges_from_cert
+    from nlce.expansion.cumulant import TableShape
+    geo = geometry.geometry(SITE, 5, TRIANGULAR, PLAIN, pairs=False,
+                            verbose=False)
+    keys = geo["keys"]
+    raw = {}
+    for k in keys:
+        nv, _ = edges_from_cert(PLAIN.cert_of(k))
+        raw[k] = {(u, w): [F(1 + u + 3 * w, 7)] * 5
+                  for u in range(nv) for w in range(nv)}
+    shape = TableShape(include_diagonal=True)
+    assert shape.needs_vmap
+    subs = geometry.subtractions(SITE, 5, TRIANGULAR, PLAIN, keys,
+                                 shape.needs_vmap, verbose=False)
+    assert (cumulants(SITE, keys, raw, 4, shape, PLAIN)
+            == cumulants(SITE, keys, raw, 4, shape, PLAIN, subs=subs))
+
+
+def test_whole_cluster_shapes_collapse_repeats_into_a_count(isolated):
+    """The saving: one subtraction per distinct subclass, not per embedding."""
+    from nlce.expansion.cumulant import subtraction_list
+    from nlce.core.graphs import edges_from_cert
+    geo = geometry.geometry(SITE, 6, TRIANGULAR, PLAIN, pairs=False,
+                            verbose=False)
+    keys = geo["keys"]
+    subs = geometry.subtractions(SITE, 6, TRIANGULAR, PLAIN, keys, False,
+                                 verbose=False)
+    collapsed = embeddings = 0
+    for key, lst in subs["subs"].items():
+        nv, edges = edges_from_cert(PLAIN.cert_of(key))
+        collapsed += len(lst)
+        embeddings += sum(c for _, _, c in lst)
+        # the counts must account for every embedding, exactly once each
+        assert sum(c for _, _, c in lst) == sum(
+            1 for _ in SITE.subclusters(nv, edges))
+        assert [k2 for k2, _, _ in lst] == [
+            k2 for k2, _, _ in subtraction_list(SITE, PLAIN, key, nv, edges,
+                                                False)]
+    assert collapsed < embeddings
+
+
+def test_subtraction_table_is_cached_not_rebuilt(isolated):
+    geo = geometry.geometry(BOND, 4, TRIANGULAR, PLAIN, pairs=False,
+                            verbose=False)
+    a = geometry.subtractions(BOND, 4, TRIANGULAR, PLAIN, geo["keys"], False,
+                              verbose=False)
+    b = geometry.subtractions(BOND, 4, TRIANGULAR, PLAIN, geo["keys"], False,
+                              verbose=False)
+    assert a["subs"] == b["subs"]
+
+
+def test_the_two_table_variants_do_not_share_a_file(isolated):
+    """A count-collapsed table would silently corrupt a pair-resolved run."""
+    import os
+    geo = geometry.geometry(BOND, 3, TRIANGULAR, PLAIN, pairs=False,
+                            verbose=False)
+    for vmaps in (True, False):
+        geometry.subtractions(BOND, 3, TRIANGULAR, PLAIN, geo["keys"], vmaps,
+                              verbose=False)
+    names = [n for n in os.listdir(cache.cache_dir()) if n.startswith("subs_")]
+    assert len(names) == 2
+
+
 # ---------------------------------------------------------------- engine ----
 
 def test_run_reports_its_own_provenance(isolated):
@@ -265,6 +346,18 @@ def test_run_accepts_a_kind_by_name(isolated):
     a = run(TOY, "bond", 3, lat=TRIANGULAR, verbose=False)
     b = run(TOY, BOND, 3, lat=TRIANGULAR, verbose=False)
     assert a["edges"] == b["edges"]
+
+
+def test_prebuilt_geometry_satisfies_a_locked_down_run(isolated, monkeypatch):
+    """build_geometry must prebuild everything a run reads, the table included.
+
+    Array jobs prebuild once and then set NLCE_REQUIRE_GEOMETRY, so anything
+    the run still has to construct itself becomes a hard failure there.
+    """
+    from nlce.expansion.engine import build_geometry
+    build_geometry(TOY, BOND, 3, TRIANGULAR, verbose=False)
+    monkeypatch.setenv("NLCE_REQUIRE_GEOMETRY", "1")
+    assert run(TOY, BOND, 3, lat=TRIANGULAR, verbose=False)["edges"]
 
 
 def test_run_requires_a_lattice():

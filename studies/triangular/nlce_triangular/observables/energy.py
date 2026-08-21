@@ -52,13 +52,14 @@ class _EnergyShape(Shape):
             W["Hp"][(u, u)][0] -= 1
         return W
 
-    def subtract(self, target, source, verts, vmap, order):
+    def subtract(self, target, source, pairs, order, count=1):
         te, se = target["E"], source["E"]
         for k in range(order + 1):
             if se[k]:
-                te[k] -= se[k]
+                te[k] -= count * se[k] if count != 1 else se[k]
         for name in ("Hp", "Hh"):
-            self._table.subtract(target[name], source[name], verts, vmap, order)
+            self._table.subtract(target[name], source[name], pairs, order,
+                                 count)
 
 
 class Energy(Observable):

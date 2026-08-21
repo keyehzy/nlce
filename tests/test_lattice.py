@@ -111,3 +111,24 @@ def test_connected_rejects_disjoint_bonds():
 def test_sites_of_collects_endpoints():
     assert sites_of([((0, 0), (1, 0)), ((1, 0), (1, 1))]) == {
         (0, 0), (1, 0), (1, 1)}
+
+
+# ------------------------------------------------- canonical-labelling memo ----
+
+def test_canonical_memo_is_stable_and_read_only():
+    """A cached perm is shared, so a caller must not be able to mutate it."""
+    from nlce.core.graphs import canonical
+    edges = [(0, 1), (1, 2), (2, 0), (2, 3)]
+    a = canonical(4, edges)
+    b = canonical(4, list(reversed([(v, u) for u, v in edges])))
+    assert a == b                       # same graph, whatever the edge order
+    assert isinstance(a[1], tuple)      # immutable, so no aliasing bug
+
+
+def test_canonical_memo_survives_being_dropped():
+    """The cap clears the memo; results must not depend on that."""
+    from nlce.core import graphs
+    edges = [(0, 1), (1, 2), (2, 3)]
+    want = graphs.canonical(4, edges)
+    graphs._CANON_CACHE.clear()
+    assert graphs.canonical(4, edges) == want

@@ -64,14 +64,38 @@ def _certificate(adj, perm, n):
     return (n, tuple(bits))
 
 
+_CANON_CACHE = {}
+
+#: entries kept before the canonical-labelling memo is dropped and refilled.
+#: The subtraction re-canonicalises the *same* few thousand subgraphs over and
+#: over, so almost all of the benefit is in the first few thousand entries; the
+#: cap is what stops a long run from turning the memo into a leak.
+_CANON_CACHE_MAX = 200000
+
+
 def canonical(nverts, edges):
-    """Return (certificate, perm) with perm[v] = canonical index of vertex v."""
+    """Return (certificate, perm) with perm[v] = canonical index of vertex v.
+
+    Memoised on the edge set: subcluster subtraction asks for the same small
+    graphs thousands of times, and the individualisation-refinement below is
+    the most expensive thing in that loop.
+    """
+    ck = (nverts, tuple(sorted(tuple(sorted(e)) for e in edges)))
+    got = _CANON_CACHE.get(ck)
+    if got is not None:
+        return got
     adj = [[] for _ in range(nverts)]
     for u, v in edges:
         adj[u].append(v)
         adj[v].append(u)
     colors = _refine(adj, [0] * nverts)
-    return _canon_rec(adj, colors, nverts)
+    cert, perm = _canon_rec(adj, colors, nverts)
+    # a tuple, so that a caller cannot mutate what the next caller will read
+    got = (cert, tuple(perm))
+    if len(_CANON_CACHE) >= _CANON_CACHE_MAX:
+        _CANON_CACHE.clear()
+    _CANON_CACHE[ck] = got
+    return got
 
 
 def graph_key(sites, bonds):

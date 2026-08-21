@@ -19,13 +19,20 @@ cluster, a third:
 
 `accp` is much the largest part, and observables that only ever sum over whole
 clusters (the chiral channel) skip it.
+
+`subtractions` below caches the other half of the geometry: which classes the
+subclusters of each class fall into.  That is what the cumulant step needs, and
+it too depends only on (lattice, kind, size, classifier), so a sweep over six
+values of V/U works it out once instead of six times.
 """
 
 import time
 from fractions import Fraction as F
 
+from nlce.core.graphs import edges_from_cert
 from nlce.core.lattice import canon_disp, disp_orbit_size
 from nlce.expansion import cache
+from nlce.expansion.cumulant import subtraction_list
 
 ZERO = F(0)
 
@@ -80,3 +87,58 @@ def _accumulate_pairs(accp, lat, sites, m, key, orbit):
             dd = accp.setdefault(canon_disp(lat, d), {})
             k = (key, mu, m[w])
             dd[k] = dd.get(k, ZERO) + fac
+
+
+# --------------------------------------------------------------------------
+# the subtraction table: which classes the subclusters of a class fall into
+# --------------------------------------------------------------------------
+
+def subtractions(kind, size, lat, classifier, keys, needs_vmap, verbose=True):
+    """Cached {key: [(subclass key, pairs, count)]} for one geometry.
+
+    `needs_vmap` comes from the observable's `Shape`.  When it is False the
+    list is collapsed to one entry per distinct subclass with a count; when it
+    is True each embedding is kept separately, with `pairs` giving the
+    (parent vertex, subcluster canonical index) correspondence the pair-
+    resolved shapes need.
+
+    Cached separately from `geometry` rather than inside it, so that an
+    observable needing only one of the two does not pay for the other.
+    """
+    path = cache.cache_path(
+        "subs_%s_%s_%s_%s_%s.pkl"
+        % (classifier.tag, kind.name, lat.name, kind.size_tag(size),
+           "vmap" if needs_vmap else "count"))
+    return cache.cached(
+        path, lambda: _build_subs(kind, classifier, keys, needs_vmap, verbose),
+        label="%s %s subtraction table" % (kind.name, classifier.tag))
+
+
+def _build_subs(kind, classifier, keys, needs_vmap, verbose):
+    t0 = time.time()
+    pool = {}
+
+    def intern(x):
+        """One shared object per distinct value.
+
+        Subclass keys and vertex correspondences repeat heavily across parents,
+        and pickle stores a repeated *object* by reference, so interning is
+        what keeps the file from being several times larger than it needs.
+        """
+        return pool.setdefault(x, x)
+
+    subs = {}
+    total = 0
+    for key in keys:
+        nv, edges = edges_from_cert(classifier.cert_of(key))
+        lst = [(intern(k2), intern(pairs), c)
+               for k2, pairs, c in
+               subtraction_list(kind, classifier, key, nv, edges, needs_vmap)]
+        subs[key] = lst
+        total += len(lst)
+    if verbose:
+        print("[%6.1fs] %s %s subtraction table: %d classes, %d entries"
+              % (time.time() - t0, kind.name, classifier.tag, len(keys),
+                 total), flush=True)
+    return {"kind": kind.name, "classifier": classifier.tag,
+            "needs_vmap": needs_vmap, "subs": subs}
