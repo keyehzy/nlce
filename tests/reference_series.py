@@ -161,3 +161,93 @@ def solve(problem, order, maxdeg=0):
             psi[(j, key)] = nxt
 
     return h
+
+
+def series_mul(a, b, order):
+    out = [ZERO] * (order + 1)
+    for i in range(order + 1):
+        if not a[i]:
+            continue
+        for j in range(order + 1 - i):
+            if b[j]:
+                out[i + j] += a[i] * b[j]
+    return out
+
+
+def series_inverse(a, order):
+    out = [ZERO] * (order + 1)
+    out[0] = F(1) / a[0]
+    for n in range(1, order + 1):
+        s = ZERO
+        for k in range(1, n + 1):
+            if a[k]:
+                s += a[k] * out[n - k]
+        out[n] = -s / a[0]
+    return out
+
+
+def _series(problem, order, op):
+    """Right eigenvector series for the perturbation `op`."""
+    sp = problem.space
+    ref = tuple(problem.model_space[0][0])
+    psi = [{ref: F(problem.model_space[0][1])}]
+    E = [ZERO]
+    for k in range(1, order + 1):
+        acc = apply_operator(sp, op, psi[k - 1])
+        E.append(acc.get(ref, ZERO))
+        for m in range(1, k):
+            if not E[m]:
+                continue
+            for st, amp in psi[k - m].items():
+                new = acc.get(st, ZERO) - E[m] * amp
+                if new:
+                    acc[st] = new
+                elif st in acc:
+                    del acc[st]
+        nxt = {}
+        for st, amp in acc.items():
+            if st == ref or not amp:
+                continue
+            den = problem.ed - diagonal(problem, st)
+            if den == 0:
+                raise ZeroDivisionError("degenerate denominator at %r" % (st,))
+            nxt[st] = amp / den
+        psi.append(nxt)
+    return psi, E
+
+
+def expectations(problem, order, observables):
+    """<A> = <phi|A|psi>/<phi|psi> per observable, as `Problem.expectations`."""
+    from nlce.core import kernel
+
+    sp = problem.space
+    rpsi, Er = _series(problem, order, problem.perturbations[0])
+    lpsi, El = _series(problem, order, kernel.transpose(problem.perturbations[0]))
+    assert Er == El, "left and right energies differ"
+
+    def contract(left, right):
+        out = [ZERO] * (order + 1)
+        for i in range(order + 1):
+            for j in range(order + 1 - i):
+                acc = ZERO
+                for st, c in left[i].items():
+                    d = right[j].get(st)
+                    if d:
+                        acc += c * d
+                if acc:
+                    out[i + j] += acc
+        return out
+
+    inv = series_inverse(contract(lpsi, rpsi), order)
+    out = []
+    for obs in observables:
+        if obs and isinstance(obs[0], kernel.Term):
+            obs = [obs]
+        applied = []
+        for b in range(order + 1):
+            vec = rpsi[b]
+            for op in reversed(obs):
+                vec = apply_operator(sp, op, vec)
+            applied.append(vec)
+        out.append(series_mul(contract(lpsi, applied), inv, order))
+    return Er, out

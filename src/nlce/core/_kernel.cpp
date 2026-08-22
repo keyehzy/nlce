@@ -48,6 +48,7 @@
 #define KER_NOCONVERGE -4
 #define KER_MEMORY -5
 #define KER_OVERFLOW -6
+#define KER_TRANSPOSE -7
 
 #define KER_MAX_SUPPORT 4
 #define KER_MAX_PARAMS 4
@@ -334,7 +335,10 @@ static void apply_op(const Space &sp, const Operator &op, const Csr *h,
             State ns;
             int32_t c;
             if (!term_apply(sp, t, st, &ns, &c)) continue;
+            // an observable may leave the basis, where the vector it will be
+            // contracted against is zero; a perturbation never does
             uint32_t dj = sp.slot[sp.rank(ns)];
+            if (dj == Space::NOSLOT) continue;
             acc[dj] = nmod_add(acc[dj], nmod_mul(a, mod_si(c, mod), mod), mod);
         }
     }
@@ -542,22 +546,236 @@ static bool solve_prime(const Problem &pr, const Basis &b,
 }
 
 // ---------------------------------------------------------------------------
+// expectation values
+// ---------------------------------------------------------------------------
+
+// <A> = dE/dg by Hellmann-Feynman, evaluated as <phi|A|psi> / <phi|psi> with
+// the left and right eigenvector series of the (non-symmetric) transformed
+// Hamiltonian.  The multi-parameter recursion gets the same number as the g^1
+// coefficient, but one operator at a time; a table of L^2 site pairs is far
+// cheaper contracted against one stored pair of series than re-expanded per
+// pair, which is why this path exists at all.
+
+static void series_inv(const std::vector<ulong> &a, int order,
+                       const nmod_t &mod, std::vector<ulong> &out) {
+    out.assign(order + 1, 0);
+    out[0] = n_invmod(a[0], mod.n);
+    for (int n = 1; n <= order; n++) {
+        ulong s = 0;
+        for (int k = 1; k <= n; k++)
+            if (a[k]) s = nmod_add(s, nmod_mul(a[k], out[n - k], mod), mod);
+        out[n] = nmod_neg(nmod_mul(s, out[0], mod), mod);
+    }
+}
+
+static void series_mul(const std::vector<ulong> &a, const std::vector<ulong> &b,
+                       int order, const nmod_t &mod, std::vector<ulong> &out) {
+    out.assign(order + 1, 0);
+    for (int i = 0; i <= order; i++) {
+        if (!a[i]) continue;
+        for (int j = 0; j + i <= order; j++)
+            if (b[j])
+                out[i + j] = nmod_add(out[i + j], nmod_mul(a[i], b[j], mod), mod);
+    }
+}
+
+// The non-degenerate recursion, keeping the vectors rather than only the block.
+static void ground_recursion(const Space &sp, const Basis &b, const Operator &op,
+                             const Csr *csr, const std::vector<ulong> &rec,
+                             uint32_t ref_idx, int order, const nmod_t &mod,
+                             std::vector<std::vector<ulong>> &psi,
+                             std::vector<ulong> &E) {
+    size_t N = b.states.size();
+    psi.assign(size_t(order) + 1, std::vector<ulong>());
+    for (int k = 0; k <= order; k++) psi[k].assign(b.layer_end[k], 0);
+    psi[0][ref_idx] = 1 % mod.n;
+    E.assign(size_t(order) + 1, 0);
+    std::vector<ulong> acc(N, 0);
+
+    for (int k = 1; k <= order; k++) {
+        uint32_t src = b.layer_end[k - 1], dstlim = b.layer_end[k];
+        std::fill(acc.begin(), acc.begin() + dstlim, 0);
+        apply_op(sp, op, csr, b, psi[k - 1].data(), src, acc.data(), mod);
+        E[k] = acc[ref_idx];
+        for (int m = 1; m < k; m++) {
+            if (!E[m]) continue;
+            uint32_t lim = b.layer_end[k - m];
+            const ulong *pm = psi[k - m].data();
+            for (uint32_t i = 0; i < lim; i++)
+                if (pm[i])
+                    acc[i] = nmod_sub(acc[i], nmod_mul(E[m], pm[i], mod), mod);
+        }
+        ulong *pk = psi[k].data();
+        for (uint32_t i = 0; i < dstlim; i++)
+            if (acc[i] && i != ref_idx) pk[i] = nmod_mul(acc[i], rec[i], mod);
+    }
+}
+
+struct ExpectProblem {
+    Problem pr;                                  // model space holds the ref
+    Operator pert_t;                             // the transposed perturbation
+    std::vector<std::vector<Operator>> obs;      // each observable is a product
+};
+
+// One prime: both series, then every observable contracted against them.
+// Returns false on a bad prime, and sets *mismatch if the left and right
+// energies disagree, which means the supplied transpose is not one.
+static bool solve_prime_expect(const ExpectProblem &ep, const Basis &b,
+                               const std::vector<Csr> &csr, bool use_csr,
+                               const std::vector<std::vector<int32_t>> &dval,
+                               int order, ulong p, std::vector<ulong> &out,
+                               bool *mismatch) {
+    const Problem &pr = ep.pr;
+    const Space &sp = pr.sp;
+    size_t N = b.states.size();
+    nmod_t mod;
+    nmod_init(&mod, p);
+
+    if (mod_si(pr.edden, mod) == 0) return false;
+    ulong ed = nmod_mul(mod_si(pr.ednum, mod),
+                        n_invmod(mod_si(pr.edden, mod), p), mod);
+    std::vector<ulong> cmod(pr.cnum.size());
+    for (size_t k = 0; k < pr.cnum.size(); k++) {
+        ulong den = mod_si(pr.cden[k], mod);
+        if (den == 0) return false;
+        cmod[k] = nmod_mul(mod_si(pr.cnum[k], mod), n_invmod(den, p), mod);
+    }
+    uint32_t ref_idx = sp.slot[sp.rank(pr.pstates[0])];
+
+    std::vector<ulong> rec(N, 0);
+    for (size_t i = 0; i < N; i++) {
+        if (i == ref_idx) continue;
+        ulong e0 = 0;
+        for (size_t k = 0; k < cmod.size(); k++)
+            e0 = nmod_add(e0, nmod_mul(cmod[k], mod_si(dval[k][i], mod), mod), mod);
+        ulong den = nmod_sub(ed, e0, mod);
+        if (den == 0) return false;
+        rec[i] = n_invmod(den, p);
+    }
+
+    std::vector<std::vector<ulong>> psi_r, psi_l;
+    std::vector<ulong> Er, El;
+    ground_recursion(sp, b, pr.pert[0], use_csr ? &csr[0] : nullptr, rec,
+                     ref_idx, order, mod, psi_r, Er);
+    ground_recursion(sp, b, ep.pert_t, use_csr ? &csr[1] : nullptr, rec,
+                     ref_idx, order, mod, psi_l, El);
+    if (Er != El) {
+        *mismatch = true;
+        return false;
+    }
+
+    int nobs = int(ep.obs.size());
+    std::vector<ulong> norm(size_t(order) + 1, 0);
+    std::vector<std::vector<ulong>> num(size_t(nobs),
+                                        std::vector<ulong>(size_t(order) + 1, 0));
+    std::vector<ulong> scratch, scratch2;
+
+    for (int bb = 0; bb <= order; bb++) {
+        const ulong *pb = psi_r[bb].data();
+        uint32_t lim = b.layer_end[bb];
+
+        for (uint32_t s = 0; s < lim; s++) {
+            ulong x = pb[s];
+            if (!x) continue;
+            for (int a = 0; a + bb <= order; a++) {
+                // psi_l[a] reaches layer_end[a], which grows with a, so a state
+                // outside one order's support may well be inside a later one's
+                if (s >= b.layer_end[a]) continue;
+                ulong y = psi_l[a][s];
+                if (y) norm[a + bb] = nmod_add(norm[a + bb],
+                                               nmod_mul(x, y, mod), mod);
+            }
+        }
+
+        for (int o = 0; o < nobs; o++) {
+            const std::vector<Operator> &chain = ep.obs[size_t(o)];
+            if (chain.size() == 1) {
+                // fused: the operator is sparse, so walk it per state and index
+                // straight into the left vectors rather than materialising A|psi>
+                for (uint32_t s = 0; s < lim; s++) {
+                    ulong x = pb[s];
+                    if (!x) continue;
+                    State st = b.states[s];
+                    for (const Term &t : chain[0].terms) {
+                        State ns;
+                        int32_t c;
+                        if (!term_apply(sp, t, st, &ns, &c)) continue;
+                        uint32_t d = sp.slot[sp.rank(ns)];
+                        if (d == Space::NOSLOT) continue;
+                        ulong xc = nmod_mul(x, mod_si(c, mod), mod);
+                        for (int a = 0; a + bb <= order; a++) {
+                            if (d >= b.layer_end[a]) continue;
+                            ulong y = psi_l[a][d];
+                            if (y)
+                                num[o][a + bb] = nmod_add(
+                                    num[o][a + bb], nmod_mul(xc, y, mod), mod);
+                        }
+                    }
+                }
+            } else {
+                // a product of operators needs the intermediate vector
+                scratch.assign(N, 0);
+                for (uint32_t s = 0; s < lim; s++)
+                    scratch[s] = pb[s];
+                uint32_t reach = lim;
+                for (size_t q = chain.size(); q-- > 0;) {
+                    scratch2.assign(N, 0);
+                    apply_op(sp, chain[q], nullptr, b, scratch.data(), reach,
+                             scratch2.data(), mod);
+                    scratch.swap(scratch2);
+                    reach = uint32_t(N);
+                }
+                for (int a = 0; a + bb <= order; a++) {
+                    uint32_t alim = b.layer_end[a];
+                    ulong acc = 0;
+                    const ulong *pl = psi_l[a].data();
+                    for (uint32_t s = 0; s < alim; s++)
+                        if (pl[s] && scratch[s])
+                            acc = nmod_add(acc, nmod_mul(pl[s], scratch[s], mod),
+                                           mod);
+                    num[o][a + bb] = nmod_add(num[o][a + bb], acc, mod);
+                }
+            }
+        }
+    }
+
+    std::vector<ulong> inv;
+    series_inv(norm, order, mod, inv);
+
+    out.clear();
+    out.insert(out.end(), Er.begin(), Er.end());
+    std::vector<ulong> val;
+    for (int o = 0; o < nobs; o++) {
+        series_mul(num[size_t(o)], inv, order, mod, val);
+        out.insert(out.end(), val.begin(), val.end());
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // the multimodular run
 // ---------------------------------------------------------------------------
 
-static int run(const Problem &pr, const Options &opt, const Keys &keys,
-               std::vector<std::string> &out, Report &rep) {
+struct Setup {
+    Basis b;
+    std::vector<std::vector<int32_t>> dval;
+    std::vector<Csr> csr;
+    bool use_csr = false;
+};
+
+// Basis, diagonal channels, the exact degeneracy test and the hop graphs:
+// everything that depends on the cluster but not on the prime.
+static int prepare(const Problem &pr, const Options &opt, int maxdepth,
+                   Setup &su, Report &rep) {
     int64_t t0 = now_us();
     Space &sp = const_cast<Problem &>(pr).sp;
-    Basis b;
-    int maxdepth = 0;
-    for (int d : keys.depth) maxdepth = std::max(maxdepth, d);
+    Basis &b = su.b;
     int err = build_basis(sp, pr.pert, pr.pstates, maxdepth, b);
     if (err != KER_OK) return err;
     size_t N = b.states.size();
 
-    // integer diagonal channels
-    std::vector<std::vector<int32_t>> dval(pr.diag.size());
+    std::vector<std::vector<int32_t>> &dval = su.dval;
+    dval.resize(pr.diag.size());
     for (size_t k = 0; k < pr.diag.size(); k++) {
         dval[k].assign(N, 0);
         for (size_t i = 0; i < N; i++) {
@@ -577,7 +795,7 @@ static int run(const Problem &pr, const Options &opt, const Keys &keys,
     // denominator.
     int64_t B = pr.edden;
     for (size_t k = 0; k < pr.cden.size(); k++) {
-        int64_t g = n_gcd(ulong(std::abs(B)), ulong(std::abs(pr.cden[k])));
+        int64_t g = int64_t(n_gcd(ulong(std::abs(B)), ulong(std::abs(pr.cden[k]))));
         if (B > (int64_t(1) << 40) / (pr.cden[k] / g)) return KER_OVERFLOW;
         B = B / g * pr.cden[k];
     }
@@ -598,87 +816,129 @@ static int run(const Problem &pr, const Options &opt, const Keys &keys,
     uint64_t entries = 0;
     for (const Operator &op : pr.pert) entries += count_entries(sp, op, b, rows);
     double gb = (double(entries) * 12 + double(rows) * 8 * pr.pert.size()) / 1e9;
-    bool use_csr = (opt.mode == 1) || (opt.mode == 0 && gb <= opt.csr_budget_gb);
+    su.use_csr = (opt.mode == 1) || (opt.mode == 0 && gb <= opt.csr_budget_gb);
 
-    std::vector<Csr> csr(pr.pert.size());
-    if (use_csr)
+    su.csr.resize(pr.pert.size());
+    if (su.use_csr)
         for (size_t a = 0; a < pr.pert.size(); a++)
-            build_csr(sp, pr.pert[a], b, rows, csr[a]);
+            build_csr(sp, pr.pert[a], b, rows, su.csr[a]);
 
     rep.setup_us = now_us() - t0;
     rep.states = int64_t(N);
-    rep.mode = use_csr ? 1 : 2;
-    rep.entries = use_csr ? int64_t(entries) : 0;
-    rep.keys = keys.nkeys();
+    rep.mode = su.use_csr ? 1 : 2;
+    rep.entries = su.use_csr ? int64_t(entries) : 0;
+    return KER_OK;
+}
 
-    int64_t t1 = now_us();
-    int m = int(pr.pstates.size());
-    size_t nout = size_t(m) * m * keys.nkeys();
+// Accumulate residues prime by prime until two moduli reconstruct the same
+// values, which is the termination test; `step` fills one prime's residues.
+template <class Step>
+static int lift(int nout, const Options &opt, Step step,
+                std::vector<std::string> &out, Report &rep) {
     fmpz *resid = _fmpz_vec_init(nout);
     fmpz_t M;
     fmpz_init(M);
     fmpq *prev = _fmpq_vec_init(nout);
     fmpq *cur = _fmpq_vec_init(nout);
 
-    int used = 0, bad = 0;
+    int used = 0, bad = 0, rc = KER_OK;
     bool have_prev = false, done = false;
     ulong p = UWORD(1) << (opt.prime_bits - 1);
-    for (int tries = 0; tries < opt.max_primes && !done; tries++) {
+    for (int tries = 0; tries < opt.max_primes && !done && rc == KER_OK; tries++) {
         p = n_nextprime(p, 1);
         std::vector<ulong> h;
-        if (!solve_prime(pr, b, csr, use_csr, dval, keys, p, h)) {
-            bad++;
-            continue;
-        }
+        int st = step(p, h);
+        if (st == 1) { bad++; continue; }
+        if (st < 0) { rc = st; break; }
         // Residues stay in [0, M): fmpq_reconstruct_fmpz reads its input that
         // way and returns a wrong rational -- while reporting success -- given
         // the symmetric representative.  fmpz_CRT_ui also wants both moduli
         // above 1, so the first prime seeds the residues directly.
         if (used == 0) {
-            for (size_t k = 0; k < nout; k++) fmpz_set_ui(resid + k, h[k]);
+            for (int k = 0; k < nout; k++) fmpz_set_ui(resid + k, h[size_t(k)]);
             fmpz_set_ui(M, p);
         } else {
-            for (size_t k = 0; k < nout; k++)
-                fmpz_CRT_ui(resid + k, resid + k, M, h[k], p, 0);
+            for (int k = 0; k < nout; k++)
+                fmpz_CRT_ui(resid + k, resid + k, M, h[size_t(k)], p, 0);
             fmpz_mul_ui(M, M, p);
         }
         used++;
 
-        // Agreement across two moduli is the termination test; one successful
-        // reconstruction means nothing, since it succeeds from the first prime
-        // on whatever the residue happens to be.
+        // One successful reconstruction means nothing: it succeeds from the
+        // first prime on whatever the residue happens to be.
         bool ok = true;
-        for (size_t k = 0; k < nout; k++)
+        for (int k = 0; k < nout; k++)
             if (!fmpq_reconstruct_fmpz(cur + k, resid + k, M)) ok = false;
         if (ok && have_prev) {
             done = true;
-            for (size_t k = 0; k < nout; k++)
+            for (int k = 0; k < nout; k++)
                 if (!fmpq_equal(cur + k, prev + k)) { done = false; break; }
         }
         if (ok && !done) {
-            for (size_t k = 0; k < nout; k++) fmpq_set(prev + k, cur + k);
+            for (int k = 0; k < nout; k++) fmpq_set(prev + k, cur + k);
             have_prev = true;
         }
     }
 
-    if (done) {
+    if (rc == KER_OK && done) {
         out.clear();
-        out.reserve(nout);
-        for (size_t k = 0; k < nout; k++) {
+        out.reserve(size_t(nout));
+        for (int k = 0; k < nout; k++) {
             char *s = fmpq_get_str(nullptr, 10, cur + k);
             out.push_back(s);
             flint_free(s);
         }
+    } else if (rc == KER_OK) {
+        rc = KER_NOCONVERGE;
     }
     rep.primes = used;
     rep.bad = bad;
-    rep.solve_us = now_us() - t1;
 
     _fmpq_vec_clear(prev, nout);
     _fmpq_vec_clear(cur, nout);
     _fmpz_vec_clear(resid, nout);
     fmpz_clear(M);
-    return done ? KER_OK : KER_NOCONVERGE;
+    return rc;
+}
+
+static int run_expect(const ExpectProblem &ep, const Options &opt, int order,
+                      std::vector<std::string> &out, Report &rep) {
+    Setup su;
+    int err = prepare(ep.pr, opt, order, su, rep);
+    if (err != KER_OK) return err;
+    rep.keys = int64_t(ep.obs.size()) + 1;
+
+    int64_t t1 = now_us();
+    bool mismatch = false;
+    int nout = (order + 1) * (1 + int(ep.obs.size()));
+    int rc = lift(nout, opt, [&](ulong p, std::vector<ulong> &h) {
+        if (solve_prime_expect(ep, su.b, su.csr, su.use_csr, su.dval, order, p,
+                               h, &mismatch))
+            return 0;
+        return mismatch ? int(KER_TRANSPOSE) : 1;
+    }, out, rep);
+    rep.solve_us = now_us() - t1;
+    return rc;
+}
+
+static int run(const Problem &pr, const Options &opt, const Keys &keys,
+               std::vector<std::string> &out, Report &rep) {
+    int maxdepth = 0;
+    for (int d : keys.depth) maxdepth = std::max(maxdepth, d);
+    Setup su;
+    int err = prepare(pr, opt, maxdepth, su, rep);
+    if (err != KER_OK) return err;
+    rep.keys = keys.nkeys();
+
+    int64_t t1 = now_us();
+    int m = int(pr.pstates.size());
+    int nout = m * m * keys.nkeys();
+    int rc = lift(nout, opt, [&](ulong p, std::vector<ulong> &h) {
+        return solve_prime(pr, su.b, su.csr, su.use_csr, su.dval, keys, p, h)
+                   ? 0 : 1;
+    }, out, rep);
+    rep.solve_us = now_us() - t1;
+    return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +1005,28 @@ static int parse_term(PyObject *obj, const Space &sp, Term &t) {
     }
     Py_DECREF(os);
     Py_DECREF(cs);
+
+    // A term that changes the conserved total leaves the state space, and its
+    // destination would be ranked against the wrong table -- silently, since
+    // the rank of a state with the wrong total is still a number.
+    if (sp.N >= 0) {
+        for (int i = 0; i < want; i++) {
+            if (t.out[i] < 0) continue;
+            int a = 0, bsum = 0, x = i, y = t.out[i];
+            for (int q = 0; q < t.nsup; q++) {
+                a += x % sp.d;
+                bsum += y % sp.d;
+                x /= sp.d;
+                y /= sp.d;
+            }
+            if (a != bsum) {
+                PyErr_Format(PyExc_ValueError,
+                             "term does not conserve the total: configuration "
+                             "%d sums to %d and its image to %d", i, a, bsum);
+                return -1;
+            }
+        }
+    }
     return 0;
 }
 
@@ -789,6 +1071,53 @@ static int parse_state(PyObject *obj, const Space &sp, State *s) {
         return -1;
     }
     *s = v;
+    return 0;
+}
+
+static int parse_rational(PyObject *obj, int64_t *num, int64_t *den) {
+    long long a, b;
+    if (!PyArg_ParseTuple(obj, "LL", &a, &b)) return -1;
+    if (b == 0) {
+        PyErr_SetString(PyExc_ValueError, "zero denominator");
+        return -1;
+    }
+    if (b < 0) { a = -a; b = -b; }
+    *num = a;
+    *den = b;
+    return 0;
+}
+
+// the diagonal: one integer-valued operator per rational coupling
+static int parse_channels(PyObject *diag_obj, PyObject *coup_obj, Problem &pr) {
+    PyObject *seq = PySequence_Fast(diag_obj, "diagonal must be a sequence");
+    if (!seq) return -1;
+    Py_ssize_t nd = PySequence_Fast_GET_SIZE(seq);
+    pr.diag.resize(size_t(nd));
+    for (Py_ssize_t k = 0; k < nd; k++)
+        if (parse_operator(PySequence_Fast_GET_ITEM(seq, k), pr.sp,
+                           pr.diag[size_t(k)])) {
+            Py_DECREF(seq);
+            return -1;
+        }
+    Py_DECREF(seq);
+
+    seq = PySequence_Fast(coup_obj, "couplings must be a sequence");
+    if (!seq) return -1;
+    if (PySequence_Fast_GET_SIZE(seq) != nd) {
+        Py_DECREF(seq);
+        PyErr_SetString(PyExc_ValueError, "one coupling per diagonal channel");
+        return -1;
+    }
+    for (Py_ssize_t k = 0; k < nd; k++) {
+        int64_t a, b;
+        if (parse_rational(PySequence_Fast_GET_ITEM(seq, k), &a, &b)) {
+            Py_DECREF(seq);
+            return -1;
+        }
+        pr.cnum.push_back(a);
+        pr.cden.push_back(b);
+    }
+    Py_DECREF(seq);
     return 0;
 }
 
@@ -842,47 +1171,8 @@ static PyObject *py_solve(PyObject *self, PyObject *args) {
         }
     Py_DECREF(seq);
 
-    seq = PySequence_Fast(diag_obj, "diagonal must be a sequence");
-    if (!seq) return nullptr;
-    Py_ssize_t nd = PySequence_Fast_GET_SIZE(seq);
-    pr.diag.resize(size_t(nd));
-    for (Py_ssize_t k = 0; k < nd; k++)
-        if (parse_operator(PySequence_Fast_GET_ITEM(seq, k), pr.sp,
-                           pr.diag[size_t(k)])) {
-            Py_DECREF(seq);
-            return nullptr;
-        }
-    Py_DECREF(seq);
-
-    seq = PySequence_Fast(coup_obj, "couplings must be a sequence");
-    if (!seq) return nullptr;
-    if (PySequence_Fast_GET_SIZE(seq) != nd) {
-        Py_DECREF(seq);
-        return PyErr_Format(PyExc_ValueError,
-                            "one coupling per diagonal channel");
-    }
-    for (Py_ssize_t k = 0; k < nd; k++) {
-        long long a, b;
-        if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(seq, k), "LL", &a, &b)) {
-            Py_DECREF(seq);
-            return nullptr;
-        }
-        if (b == 0) {
-            Py_DECREF(seq);
-            return PyErr_Format(PyExc_ValueError, "zero coupling denominator");
-        }
-        if (b < 0) { a = -a; b = -b; }
-        pr.cnum.push_back(a);
-        pr.cden.push_back(b);
-    }
-    Py_DECREF(seq);
-
-    long long ea, eb;
-    if (!PyArg_ParseTuple(ed_obj, "LL", &ea, &eb)) return nullptr;
-    if (eb == 0) return PyErr_Format(PyExc_ValueError, "zero E_D denominator");
-    if (eb < 0) { ea = -ea; eb = -eb; }
-    pr.ednum = ea;
-    pr.edden = eb;
+    if (parse_channels(diag_obj, coup_obj, pr)) return nullptr;
+    if (parse_rational(ed_obj, &pr.ednum, &pr.edden)) return nullptr;
 
     seq = PySequence_Fast(ms_obj, "model_space must be a sequence");
     if (!seq) return nullptr;
@@ -975,8 +1265,141 @@ static PyObject *py_solve(PyObject *self, PyObject *args) {
     return Py_BuildValue("(NN)", blocks, info);
 }
 
+PyDoc_STRVAR(expectations_doc,
+"expectations(L, d, n, pert, pert_t, diagonal, couplings, ed, ref, observables,\n"
+"             order, mode, prime_bits, max_primes, csr_budget_gb)\n"
+"        -> (energy, values, report)\n"
+"\n"
+"Ground-state expectation values <A> = <phi|A|psi>/<phi|psi>, contracted from\n"
+"the left and right eigenvector series.  `pert_t` is the transpose of `pert`\n"
+"and each observable is a sequence of operators applied right to left.\n"
+"Wrapped by nlce.core.kernel.");
+
+static PyObject *py_expectations(PyObject *self, PyObject *args) {
+    int L, d, n, order;
+    PyObject *pert_obj, *pert_t_obj, *diag_obj, *coup_obj, *ed_obj, *ref_obj,
+        *obs_obj;
+    Options opt;
+    if (!PyArg_ParseTuple(args, "iiiOOOOOOOiiiid", &L, &d, &n, &pert_obj,
+                          &pert_t_obj, &diag_obj, &coup_obj, &ed_obj, &ref_obj,
+                          &obs_obj, &order, &opt.mode, &opt.prime_bits,
+                          &opt.max_primes, &opt.csr_budget_gb))
+        return nullptr;
+
+    if (L < 1 || d < 2)
+        return PyErr_Format(PyExc_ValueError, "need L >= 1 and d >= 2");
+    if (order < 0) return PyErr_Format(PyExc_ValueError, "order must be >= 0");
+    if (opt.prime_bits < 3 || opt.prime_bits > 62)
+        return PyErr_Format(PyExc_ValueError, "prime_bits must be in [3, 62]");
+    if (opt.max_primes < 1)
+        return PyErr_Format(PyExc_ValueError, "max_primes must be positive");
+    if (opt.mode < 0 || opt.mode > 2)
+        return PyErr_Format(PyExc_ValueError, "mode must be 0, 1 or 2");
+
+    ExpectProblem ep;
+    Problem &pr = ep.pr;
+    if (!pr.sp.init(L, d, n))
+        return PyErr_Format(PyExc_ValueError,
+                            "state space too large to index: L=%d d=%d n=%d",
+                            L, d, n);
+
+    pr.pert.resize(2);
+    if (parse_operator(pert_obj, pr.sp, pr.pert[0])) return nullptr;
+    if (parse_operator(pert_t_obj, pr.sp, pr.pert[1])) return nullptr;
+    ep.pert_t = pr.pert[1];
+
+    if (parse_channels(diag_obj, coup_obj, pr)) return nullptr;
+    if (parse_rational(ed_obj, &pr.ednum, &pr.edden)) return nullptr;
+
+    State ref;
+    if (parse_state(ref_obj, pr.sp, &ref)) return nullptr;
+    pr.pstates.push_back(ref);
+    pr.psign.push_back(1);
+
+    PyObject *seq = PySequence_Fast(obs_obj, "observables must be a sequence");
+    if (!seq) return nullptr;
+    Py_ssize_t nobs = PySequence_Fast_GET_SIZE(seq);
+    ep.obs.resize(size_t(nobs));
+    for (Py_ssize_t o = 0; o < nobs; o++) {
+        PyObject *chain = PySequence_Fast(PySequence_Fast_GET_ITEM(seq, o),
+                                          "an observable is a sequence of "
+                                          "operators");
+        if (!chain) { Py_DECREF(seq); return nullptr; }
+        Py_ssize_t nc = PySequence_Fast_GET_SIZE(chain);
+        if (nc < 1) {
+            Py_DECREF(chain);
+            Py_DECREF(seq);
+            return PyErr_Format(PyExc_ValueError, "empty observable");
+        }
+        ep.obs[size_t(o)].resize(size_t(nc));
+        for (Py_ssize_t q = 0; q < nc; q++)
+            if (parse_operator(PySequence_Fast_GET_ITEM(chain, q), pr.sp,
+                               ep.obs[size_t(o)][size_t(q)])) {
+                Py_DECREF(chain);
+                Py_DECREF(seq);
+                return nullptr;
+            }
+        Py_DECREF(chain);
+    }
+    Py_DECREF(seq);
+
+    std::vector<std::string> flat;
+    Report rep;
+    int rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = run_expect(ep, opt, order, flat, rep);
+    Py_END_ALLOW_THREADS
+
+    switch (rc) {
+    case KER_OK:
+        break;
+    case KER_DEGENERATE:
+        return PyErr_Format(PyExc_ZeroDivisionError,
+                            "degenerate resolvent denominator at basis state %lld",
+                            (long long)rep.where);
+    case KER_NOCONVERGE:
+        return PyErr_Format(PyExc_RuntimeError,
+                            "rational reconstruction did not converge in %d "
+                            "primes (%lld rejected)", opt.max_primes,
+                            (long long)rep.bad);
+    case KER_TRANSPOSE:
+        return PyErr_Format(PyExc_ValueError,
+                            "the left and right energy series differ, so the "
+                            "operator given as the transpose is not one");
+    case KER_OVERFLOW:
+        return PyErr_Format(PyExc_RuntimeError,
+                            "integer overflow in the diagonal channels");
+    default:
+        return PyErr_NoMemory();
+    }
+
+    PyObject *energy = PyList_New(order + 1);
+    for (int k = 0; k <= order; k++)
+        PyList_SET_ITEM(energy, k, PyUnicode_FromString(flat[size_t(k)].c_str()));
+    PyObject *values = PyList_New(nobs);
+    for (Py_ssize_t o = 0; o < nobs; o++) {
+        PyObject *row = PyList_New(order + 1);
+        for (int k = 0; k <= order; k++)
+            PyList_SET_ITEM(row, k, PyUnicode_FromString(
+                flat[size_t((o + 1) * (order + 1) + k)].c_str()));
+        PyList_SET_ITEM(values, o, row);
+    }
+    PyObject *info = Py_BuildValue(
+        "{s:L,s:L,s:L,s:s,s:L,s:L,s:d,s:d}",
+        "primes", (long long)rep.primes,
+        "bad_primes", (long long)rep.bad,
+        "states", (long long)rep.states,
+        "hops", rep.mode == 1 ? "csr" : "matrix-free",
+        "hop_entries", (long long)rep.entries,
+        "observables", (long long)nobs,
+        "setup", double(rep.setup_us) / 1e6,
+        "solve", double(rep.solve_us) / 1e6);
+    return Py_BuildValue("(NNN)", energy, values, info);
+}
+
 static PyMethodDef methods[] = {
     {"solve", py_solve, METH_VARARGS, solve_doc},
+    {"expectations", py_expectations, METH_VARARGS, expectations_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 

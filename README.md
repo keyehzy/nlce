@@ -78,6 +78,12 @@ expansion needs: `m = 1, K = 1` is a ground-state energy series, `m > 1` is a
 degenerate Bloch effective Hamiltonian, and `K > 1` gives expectation values and
 susceptibilities by Hellmann-Feynman.
 
+`Problem.expectations` is the same physics by a cheaper route when there are
+many operators to measure: it contracts a stored left and right eigenvector
+series against each one, rather than re-expanding per operator. A table over
+site pairs -- `S(q)`, say -- has `L(L-1)/2` of them, so the difference is the
+observable being affordable or not.
+
 Operators are **data**, not callbacks -- a callback per matrix element would
 give back everything the modular arithmetic wins. Each term is a support, a
 table over the support configuration, and a parity mask:

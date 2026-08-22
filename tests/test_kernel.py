@@ -259,3 +259,76 @@ def test_support_out_of_range_is_refused():
     with pytest.raises(ValueError):
         kernel.Problem(sp, [[kernel.Term.from_map(sp, (0, 9), {})]],
                        model_space=[((1, 1, 0, 0), 1)]).solve(1)
+
+
+# --------------------------------------------------------------------------
+# expectation values
+# --------------------------------------------------------------------------
+
+def pair_op(space, u, w, kind):
+    hop = {"boson": boson_hop, "spin": spin_flip, "fermion": fermion_hop}[kind]
+    return hop(space, [(min(u, w), max(u, w))])
+
+
+@pytest.mark.parametrize("kind,L,bonds,n,coup,ref", CASES)
+def test_expectations_match_the_reference(kind, L, bonds, n, coup, ref):
+    """Every site pair at once, contracted against one pair of series."""
+    pr = make_problem(kind, L, bonds, n, coup, ref=ref)
+    obs = [pair_op(pr.space, u, w, kind)
+           for u in range(L) for w in range(u + 1, L)]
+    order = 4
+    energy, values = pr.expectations(order, obs)
+    want_e, want_v = reference_series.expectations(pr, order, obs)
+    assert energy == want_e
+    assert values == want_v
+
+
+def test_chained_observable_matches_the_reference():
+    """A product of operators, applied through an intermediate vector."""
+    pr = small_problem()
+    op = boson_hop(pr.space, [(0, 1), (2, 3)])
+    obs = [[kernel.scale(op, -1), op]]
+    got = pr.expectations(4, obs)[1]
+    assert got == reference_series.expectations(pr, 4, obs)[1]
+
+
+def test_expectation_agrees_with_the_multi_parameter_route():
+    """dE/dg two ways: the K = 2 recursion and the contraction."""
+    L, bonds = 5, [(i, (i + 1) % 5) for i in range(5)]
+    coup, ref = (F(1, 97), F(1)), (1,) * L
+    a = make_problem("boson", L, bonds, L, coup, ref=ref,
+                     extra_pert=[spin_flip])
+    from_series = a.solve(4, maxdeg=1)
+    b = make_problem("boson", L, bonds, L, coup, ref=ref)
+    from_contraction = b.expectations(4, [spin_flip(b.space, bonds)])[1][0]
+    assert [from_series[(n, 1)][0][0] for n in range(5)] == from_contraction
+
+
+def test_transposing_a_fermion_term_keeps_its_mask():
+    """The string depends on the sites, not on the direction of the hop."""
+    sp = kernel.Space(6, 2, n=3)
+    for t in fermion_hop(sp, [(1, 4)]):
+        assert t.transpose().mask == t.mask
+
+
+def test_a_non_injective_term_is_not_transposable():
+    sp = kernel.Space(3, 2, n=1)
+    bad = kernel.Term.from_map(sp, (0, 1), {(1, 0): ((0, 1), 1),
+                                            (0, 1): ((0, 1), 1)})
+    with pytest.raises(ValueError):
+        bad.transpose()
+
+
+def test_a_term_that_breaks_the_conservation_law_is_refused():
+    """Its destination would be ranked against the wrong table, silently."""
+    sp = kernel.Space(4, 3, n=2)
+    bad = kernel.Term.from_map(sp, (0,), {(1,): ((2,), 1)})
+    with pytest.raises(ValueError):
+        kernel.Problem(sp, [[bad]], model_space=[((1, 1, 0, 0), 1)]).solve(1)
+
+
+def test_expectations_agree_between_csr_and_matrix_free():
+    pr = small_problem()
+    obs = [pair_op(pr.space, 0, 1, "boson")]
+    assert (pr.expectations(4, obs, mode="csr")
+            == pr.expectations(4, obs, mode="matrix-free"))

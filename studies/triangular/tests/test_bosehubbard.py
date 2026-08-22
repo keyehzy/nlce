@@ -16,7 +16,9 @@ from fractions import Fraction as F
 import pytest
 import reference_pt
 
-from nlce_triangular.pt import Cluster
+from nlce.core import kernel
+from nlce_triangular.pt import (
+    Cluster, series_inverse, series_mul)
 
 
 def chain(nbonds):
@@ -73,16 +75,52 @@ def test_multi_parameter_matches_python(v):
 def test_hellmann_feynman_identity():
     """<T> from the g^1 coefficient equals the one from the contraction.
 
-    Two different routes to dE/dg -- the multi-parameter recursion in the
-    engine, and the left/right contraction still in Python -- which is a check
-    on the engine that does not go through any reference implementation.
+    Two routes to dE/dg that share no code in the engine -- the multi-parameter
+    recursion, and the left/right contraction -- so agreeing is a check on both
+    that goes through no reference implementation at all.
     """
     L, bonds = ring(4)
     cl = Cluster(L, bonds, v=F(1, 4))
     w = [(1, 1)] * len(bonds)
     from_series = cl.gs_series_multi(5, [w], maxdeg=1)[(1,)]
-    from_contraction = cl.expect_series(5, lambda vec: cl.apply_hop(vec))
+    from_contraction = cl.expect_series(5, cl.hop_op())
     assert from_series == from_contraction
+
+
+@pytest.mark.parametrize("v", [F(0), F(1, 4), F(-1, 4)])
+def test_correlations_match_python(v):
+    """Every site pair, against the sparse-dictionary contraction."""
+    L, bonds = ring(5)
+    cl = Cluster(L, bonds, v=v)
+    got = cl.corr_series(4)
+    want = _python_corr(cl, 4)
+    assert set(got) == set(want)
+    for pair in want:
+        assert got[pair] == want[pair], pair
+
+
+def test_expectation_of_a_product_matches_python():
+    """A chained observable: the chiral moment is two weighted hops."""
+    L, bonds = ring(5)
+    cl = Cluster(L, bonds, v=F(1, 4))
+    w = [(1, -1)] * len(bonds)
+    K = cl.hop_op(weights=w)
+    got = cl.expect_series(4, [kernel.scale(K, -1), K])
+
+    def applyA(vec):
+        out = cl.apply_hop(cl.apply_hop(vec, weights=w), weights=w)
+        return {st: -a for st, a in out.items() if a}
+
+    assert got == _python_expect(cl, 4, applyA)
+
+
+def test_correlations_are_symmetric_in_the_pair():
+    cl = Cluster(*ring(4), v=F(1, 4))
+    got = cl.corr_series(4)
+    for u in range(4):
+        for w in range(4):
+            if u != w:
+                assert got[(u, w)] == got[(w, u)]
 
 
 def test_truncated_nmax_is_refused():
@@ -206,3 +244,42 @@ def _multi(K, maxdeg):
     for first in range(maxdeg + 1):
         for rest in _multi(K - 1, maxdeg - first):
             yield (first,) + rest
+
+
+def _contract(order, left, right):
+    out = [F(0)] * (order + 1)
+    for i in range(order + 1):
+        for j in range(order + 1 - i):
+            x, y = left[i], right[j]
+            if len(x) > len(y):
+                x, y = y, x
+            acc = F(0)
+            for st, c in x.items():
+                d = y.get(st)
+                if d:
+                    acc += c * d
+            if acc:
+                out[i + j] += acc
+    return out
+
+
+def _python_expect(cl, order, applyA):
+    rpsi, Er = cl.gs_series_psi(order)
+    lpsi, El = cl.gs_left_series(order)
+    assert Er[:order + 1] == El[:order + 1]
+    norm = _contract(order, lpsi, rpsi)
+    num = _contract(order, lpsi, [applyA(rpsi[b]) for b in range(order + 1)])
+    return series_mul(num, series_inverse(norm, order), order)
+
+
+def _python_corr(cl, order):
+    out = {}
+    for u in range(cl.L):
+        for w in range(cl.L):
+            if u == w:
+                continue
+            out[(u, w)] = _python_expect(
+                cl, order,
+                lambda vec, u=u, w=w: cl.apply_hop(vec, weights=[(1, 1)],
+                                                   bonds=[(u, w)]))
+    return out

@@ -23,6 +23,7 @@ lives in `nlce_triangular.current`.
 
 from fractions import Fraction as F
 
+from nlce.core import kernel
 from nlce.core.graphs import edges_from_cert
 from nlce_triangular.pt import Cluster, series_inverse, series_mul
 from nlce.expansion.cumulant import SeriesShape
@@ -47,14 +48,16 @@ def chi_kernel(key, order, v):
 
 
 def m0_kernel(key, order, v):
-    """<j^2> series of one decorated cluster class."""
+    """<j^2> series of one decorated cluster class.
+
+    K = -i j is the signed hopping, so j^2 = -K^2 and the observable is the
+    product of two weighted hoppings with a minus sign, handed to the engine as
+    a chain rather than composed into one operator: composing them would need a
+    four-site table, which at soft-core filling is large.
+    """
     cl, w = _cluster_and_weights(key, v)
-
-    def applyA(vec):
-        out = cl.apply_hop(cl.apply_hop(vec, weights=w), weights=w)
-        return {st: -a for st, a in out.items() if a}
-
-    return cl.expect_series(order, applyA)
+    K = cl.hop_op(weights=w)
+    return cl.expect_series(order, [kernel.scale(K, -1), K])
 
 
 class _Chiral(Observable):

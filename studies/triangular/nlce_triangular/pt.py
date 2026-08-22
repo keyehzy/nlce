@@ -28,10 +28,14 @@ WHERE THE WORK HAPPENS.  The ground-state, effective-Hamiltonian and
 multi-parameter series are evaluated by `nlce.core.kernel`, which knows no
 physics at all: this module hands it the model as data -- a state space, the
 diagonal energy as couplings times integer channels, and the hopping as local
-terms -- and gets exact rational series back.  The one-body correlations below
-are still Python, because they contract a left and a right eigenvector series
-rather than reading a block off the recursion, and the engine does not expose
-that yet.
+terms -- and gets exact rational series back.  That covers the whole module:
+energies and effective Hamiltonians read a block off the recursion, and the
+one-body correlations and expectation values contract the left and right
+eigenvector series against an operator, which the engine also does.
+
+The sparse-dictionary routines below (`apply_hop`, `resolvent`, and the
+eigenvector series) are kept because they say plainly what the transformed
+operators are, and the study's tests check the engine against them.
 """
 
 from fractions import Fraction as F
@@ -113,6 +117,7 @@ class Cluster:
         self.bonds = [(min(i, j), max(i, j)) for (i, j) in bonds]
         self.v = F(v)
         self.nmax = nmax
+        self._space = None
 
     # ---------------- diagonal energy -------------------------------------
     def e0(self, st):
@@ -205,6 +210,13 @@ class Cluster:
         """
         return self.gs_series_multi(order, [])[()]
 
+    @property
+    def space(self):
+        """The Mott state space of this cluster, N = L."""
+        if self._space is None:
+            self._space = _space(self.L, self.L)
+        return self._space
+
     def _problem(self, extras, N=None, ed=0, model_space=None):
         """This cluster as a `kernel.Problem`."""
         if self.nmax < self.L:
@@ -295,6 +307,14 @@ class Cluster:
             psi.append(self.resolvent(acc, F(0), P))
         return psi, E
 
+    def hop_op(self, weights=None, space=None):
+        """The hopping as engine terms, for building observables."""
+        return _hop_terms(space or self.space, self.bonds, weights=weights)
+
+    def pair_op(self, u, w, space=None):
+        """b^dag_u b_w + b^dag_w b_u on one site pair, bonded or not."""
+        return _hop_terms(space or self.space, [(min(u, w), max(u, w))])
+
     def corr_series(self, order):
         """Series of  < b^dag_u b_w + b^dag_w b_u >  for all site pairs (u,w).
 
@@ -303,82 +323,30 @@ class Cluster:
         what makes the linked-cluster theorem applicable; it is evaluated as
         <phi|A|psi>/<phi|psi> with the left and right eigenvectors of the
         similarity-transformed Hamiltonian.
+
+        Every pair goes to the engine at once, contracted against one stored
+        pair of series: the alternative is to re-expand per pair, and there are
+        L(L-1)/2 of them.  The operator is symmetric in u and w, so only the
+        ordered halves are computed and the table is mirrored.
         """
-        rpsi, Er = self.gs_series_psi(order)
-        lpsi, El = self.gs_left_series(order)
-        assert Er[:order + 1] == El[:order + 1], "left/right energies differ"
-
-        # norm series  <phi|psi>
-        norm = [ZERO] * (order + 1)
-        for a in range(order + 1):
-            for b in range(order + 1 - a):
-                s = ZERO
-                la, pb = lpsi[a], rpsi[b]
-                if len(la) > len(pb):
-                    la, pb = pb, la
-                for st, c in la.items():
-                    d = pb.get(st)
-                    if d:
-                        s += c * d
-                if s:
-                    norm[a + b] += s
-        inv = series_inverse(norm, order)
-
+        pairs = [(u, w) for u in range(self.L) for w in range(u + 1, self.L)]
+        obs = [self.pair_op(u, w) for u, w in pairs]
+        _, values = self._problem([]).expectations(order, obs)
         out = {}
-        for u in range(self.L):
-            for w in range(self.L):
-                if u == w:
-                    continue
-                num = [ZERO] * (order + 1)
-                Apsi = [self.apply_hop(rpsi[b], weights=[(1, 1)],
-                                       bonds=[(u, w)]) for b in range(order + 1)]
-                for a in range(order + 1):
-                    for b in range(order + 1 - a):
-                        s = ZERO
-                        la, pb = lpsi[a], Apsi[b]
-                        if len(la) > len(pb):
-                            la, pb = pb, la
-                        for st, c in la.items():
-                            d = pb.get(st)
-                            if d:
-                                s += c * d
-                        if s:
-                            num[a + b] += s
-                out[(u, w)] = series_mul(num, inv, order)
+        for (u, w), series in zip(pairs, values):
+            out[(u, w)] = series
+            out[(w, u)] = list(series)
         return out
 
-    def expect_series(self, order, applyA):
+    def expect_series(self, order, op):
         """Series of the ground-state expectation <A> = dE/dg for H -> H + g*A.
 
-        `applyA(vec)` must apply the similarity-transformed operator.  Computed
-        as <phi|A|psi>/<phi|psi> with the left and right eigenvectors of the
-        transformed Hamiltonian; by Hellmann-Feynman this is dE/dg, to which
-        the linked-cluster theorem applies.
+        `op` is the similarity-transformed operator as engine terms, or a
+        sequence of operators applied right to left.  By Hellmann-Feynman this
+        is dE/dg, to which the linked-cluster theorem applies.
         """
-        rpsi, Er = self.gs_series_psi(order)
-        lpsi, El = self.gs_left_series(order)
-        assert Er[:order + 1] == El[:order + 1], "left/right energies differ"
-
-        def contract(a, b):
-            out = [ZERO] * (order + 1)
-            for i in range(order + 1):
-                for j in range(order + 1 - i):
-                    x, y = a[i], b[j]
-                    if len(x) > len(y):
-                        x, y = y, x
-                    s = ZERO
-                    for st, c in x.items():
-                        d = y.get(st)
-                        if d:
-                            s += c * d
-                    if s:
-                        out[i + j] += s
-            return out
-
-        norm = contract(lpsi, rpsi)
-        Apsi = [applyA(rpsi[b]) for b in range(order + 1)]
-        num = contract(lpsi, Apsi)
-        return series_mul(num, series_inverse(norm, order), order)
+        _, values = self._problem([]).expectations(order, [op])
+        return values[0]
 
     def gs_series_psi(self, order):
         """Right ground-state eigenvector series and energy series."""
