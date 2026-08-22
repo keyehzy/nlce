@@ -1,21 +1,26 @@
-"""The compiled engine against the rational reference, on three models.
+"""The compiled engine against the rational reference, on models it has not seen.
 
-The engine knows no physics, so it is tested with physics it has never seen:
-soft-core bosons, spins with a conserved magnetization, and spinless fermions
-whose terms carry Jordan-Wigner masks.  All three go through
-`reference_series`, which runs the same recursion in exact rationals.
+The engine knows no physics, so it is tested with plenty of it: soft-core
+bosons, spins with a conserved magnetization, spinless fermions whose terms
+carry Jordan-Wigner masks, spinful fermions at fixed (N_up, N_down), bosons at
+fixed particle number and dipole moment, and a pairing model held in a fermion
+parity sector.  All of them go through `reference_series`, which runs the same
+recursion in exact rationals.
 
 The failure mode being guarded is not a crash.  A lost prime, a reconstruction
 accepted before it converged, or a state-space ranking that is not injective
 all return a plausible series that is simply wrong.
 """
 
+import math
 from fractions import Fraction as F
 
 import pytest
 import reference_series
+import test_operators as ops
 
 from nlce.core import kernel
+from nlce.core.kernel import MAX_CHARGES, Charge, Space
 
 
 def chain(n):
@@ -332,3 +337,243 @@ def test_expectations_agree_between_csr_and_matrix_free():
     obs = [pair_op(pr.space, 0, 1, "boson")]
     assert (pr.expectations(4, obs, mode="csr")
             == pr.expectations(4, obs, mode="matrix-free"))
+
+
+# --------------------------------------------------------------------------
+# conserved charges
+# --------------------------------------------------------------------------
+#
+# The sector is cut out by any number of additive charges, each an integer
+# table over the sites and the local states.  What that buys, beyond a second
+# particle number, is that the ranking stays dense on the smaller sector: the
+# tests below pin the sector sizes as well as the series, because an index that
+# is merely injective and one that is exactly right cost different memory and
+# are told apart by nothing else.
+
+
+def nothing(space):
+    """A term that annihilates every state; valid under any charge."""
+    return kernel.Term.from_map(space, (0,), {})
+
+
+NEEL = [(1, 0), (0, 1), (1, 0), (0, 1)]
+
+
+def hubbard(L, bonds, nup, ndn, modes, local=ops.SPINFUL, graded=True,
+            u=F(1, 97)):
+    """Spinful fermions on d = 4 physical sites, at fixed (N_up, N_down).
+
+    The sector is C(L, N_up) * C(L, N_down) rather than the C(2L, N) an
+    expansion into 2L unrelated orbitals would rank, and the support of a
+    hopping term is two sites rather than four.
+
+    Everything is written in the mode occupations -- the reference state, the
+    interaction, the potential -- so that only the encoding changes when
+    `local` does, and the series may not.
+    """
+    d = len(local)
+    index = {m: n for n, m in enumerate(local)}
+    parity = [(a + b) % 2 for a, b in local]
+    sp = Space(L, d,
+               charges=[Charge("N_up", nup, [a for a, _ in local]),
+                        Charge("N_down", ndn, [b for _, b in local])],
+               parity=parity if graded else None)
+    hop = [ops.packed_hop(sp, local, a, b, spin)
+           for i, j in bonds for a, b in ((i, j), (j, i)) for spin in (0, 1)]
+    double = index[(1, 1)]
+    doubles = [kernel.Term.from_map(sp, (i,), {(double,): ((double,), 1)})
+               for i in range(L)]
+    # a potential distinct on every state, so that the reference stays
+    # non-degenerate; base 6 because the local value runs 0..3
+    pot = [kernel.Term.from_map(
+        sp, (i,), {(n,): ((n,), (a + 2 * b) * 6 ** i)
+                   for n, (a, b) in enumerate(local)})
+        for i in range(L)]
+    ref = tuple(index[m] for m in modes)
+    pr = kernel.Problem(sp, [hop], diagonal=[(u, doubles), (F(1), pot)], ed=0,
+                        model_space=[(ref, 1)])
+    pr.ed = reference_series.diagonal(pr, ref)
+    return pr
+
+
+def test_hubbard_series_matches_the_reference():
+    L = 4
+    pr = hubbard(L, [(i, i + 1) for i in range(L - 1)], 2, 2, NEEL)
+    assert pr.solve(4) == reference_series.solve(pr, 4)
+
+
+def test_the_hubbard_sector_is_indexed_exactly():
+    """Hopping is ergodic on the sector, so BFS must find it whole and no larger."""
+    L = 4
+    pr = hubbard(L, [(i, (i + 1) % L) for i in range(L)], 2, 2, NEEL)
+    rep = {}
+    pr.solve(6, report=rep)
+    assert rep["states"] == math.comb(L, 2) ** 2 == 36
+
+
+def test_reordering_the_local_basis_leaves_the_series_alone():
+    """Which digit names which local state is a labelling, and nothing else.
+
+    |0>, |up>, |up down>, |down> is graded by the digit and |0>, |up>, |down>,
+    |up down> is not, so the two agree only if the string reads the parity
+    table rather than the digit.  The charge tables move with the ordering too.
+    """
+    L = 4
+    bonds = [(i, (i + 1) % L) for i in range(L)]
+    a = hubbard(L, bonds, 2, 2, NEEL)
+    b = hubbard(L, bonds, 2, 2, NEEL, local=ops.SPINFUL_ALT)
+    assert a.space.d == b.space.d and a.space.charges[0].values != \
+        b.space.charges[0].values
+    assert a.solve(4) == b.solve(4)
+
+
+def test_dropping_the_grading_changes_the_model():
+    """The negative control: the reordering only survives because of the table."""
+    L = 4
+    bonds = [(i, (i + 1) % L) for i in range(L)]
+    a = hubbard(L, bonds, 2, 2, NEEL, local=ops.SPINFUL_ALT)
+    b = hubbard(L, bonds, 2, 2, NEEL, local=ops.SPINFUL_ALT, graded=False)
+    assert a.solve(4) != b.solve(4)
+    assert a.solve(4) == reference_series.solve(a, 4)
+
+
+def test_the_two_hubbard_charges_are_both_enforced():
+    """A term that trades an up for a down conserves N but neither charge."""
+    sp = Space(4, 4, charges=[Charge("N_up", 2, [0, 1, 1, 0]),
+                              Charge("N_down", 2, [0, 0, 1, 1])])
+    flip = kernel.Term.from_map(sp, (0,), {(1,): ((3,), 1)})
+    with pytest.raises(ValueError, match="N_up"):
+        kernel.Problem(sp, [[flip]], model_space=[((1, 1, 3, 3), 1)]).solve(1)
+
+
+def test_a_model_state_must_carry_every_charge():
+    """N_up is right here, so the message has to name the one that is not."""
+    sp = Space(4, 4, charges=[Charge("N_up", 2, [0, 1, 1, 0]),
+                              Charge("N_down", 2, [0, 0, 1, 1])])
+    with pytest.raises(ValueError, match="N_down"):
+        kernel.Problem(sp, [[nothing(sp)]],
+                       model_space=[((1, 1, 3, 0), 1)]).solve(1)
+
+
+# --- site-dependent charges ------------------------------------------------
+
+def pair_hop(space, j):
+    """b+_{j-1} b+_{j+1} b_j b_j: one boson each way, so the dipole moment holds."""
+    d = space.d
+    rule = {(a, c, e): ((a + 1, c - 2, e + 1), c * (c - 1))
+            for a in range(d - 1) for c in range(2, d) for e in range(d - 1)}
+    return kernel.Term.from_map(space, (j - 1, j, j + 1), rule)
+
+
+def dipole_space(L=5, nmax=2, n=3, p=6):
+    return Space(L, nmax + 1, charges=[
+        Charge("N", n, range(nmax + 1)),
+        Charge("dipole", p,
+               [[i * k for k in range(nmax + 1)] for i in range(L)])])
+
+
+def test_a_plain_hop_does_not_conserve_a_dipole_moment():
+    """It conserves the other charge, so the message has to say which one."""
+    sp = dipole_space()
+    with pytest.raises(ValueError, match="dipole"):
+        kernel.Problem(sp, [boson_hop(sp, [(0, 1)])],
+                       model_space=[((0, 1, 1, 1, 0), 1)]).solve(1)
+
+
+def test_a_dipole_conserving_model_matches_the_reference():
+    sp = dipole_space()
+    ref = (0, 2, 0, 0, 1)
+    pert = [pair_hop(sp, j) for j in range(1, sp.L - 1)]
+    pr = kernel.Problem(sp, [pert], diagonal=[(F(1), field(sp))], ed=0,
+                        model_space=[(ref, 1)])
+    pr.ed = reference_series.diagonal(pr, ref)
+    assert pr.solve(4) == reference_series.solve(pr, 4)
+
+
+# --- modular charges -------------------------------------------------------
+
+def test_a_modular_charge_holds_a_pairing_model_in_one_sector():
+    """Pairing moves N by two, so only the fermion parity is left to fix.
+
+    Without it the alternative is the whole 2^L Fock space; with it the sector
+    is half of that, and still exactly ranked.
+    """
+    L = 6
+    sp = Space(L, 2, charges=[Charge("parity", 0, [0, 1], modulus=2)])
+    pert = []
+    for i, j in [(i, i + 1) for i in range(L - 1)]:
+        for o in ((("cd", i), ("c", j)), (("cd", j), ("c", i)),
+                  (("cd", i), ("cd", j)), (("c", j), ("c", i))):
+            pert.append(ops.build_term(sp, o))
+    ref = (0,) * L
+    pr = kernel.Problem(sp, [pert], diagonal=[(F(1), field(sp))], ed=0,
+                        model_space=[(ref, 1)])
+    pr.ed = reference_series.diagonal(pr, ref)
+    rep = {}
+    got = pr.solve(5, report=rep)
+    assert rep["states"] == 2 ** (L - 1)
+    assert got == reference_series.solve(pr, 5)
+
+
+def test_a_state_in_the_wrong_modular_sector_is_refused():
+    sp = Space(4, 2, charges=[Charge("parity", 0, [0, 1], modulus=2)])
+    with pytest.raises(ValueError, match="modulo 2"):
+        kernel.Problem(sp, [[nothing(sp)]],
+                       model_space=[((1, 0, 0, 0), 1)]).solve(1)
+
+
+# --- the indexing strategies -----------------------------------------------
+
+def test_n_is_sugar_for_a_single_charge():
+    assert Space(4, 3, n=2)._raw() == Space(
+        4, 3, charges=[Charge("N", 2, [0, 1, 2])])._raw()
+
+
+def test_n_and_charges_are_mutually_exclusive():
+    with pytest.raises(ValueError):
+        Space(4, 3, n=2, charges=[Charge("N", 2, [0, 1, 2])])
+
+
+def test_a_scaled_charge_table_indexes_the_same_sector():
+    """The same operators through the general ranker instead of the digit-sum one.
+
+    q(n) = 2n cuts out exactly the states q(n) = n does, but is no longer the
+    bounded-composition special case, so this compares the two code paths on a
+    problem whose answer cannot depend on which one runs.
+    """
+    L, bonds = 5, [(i, (i + 1) % 5) for i in range(5)]
+    a = make_problem("boson", L, bonds, L, (F(1, 97), F(1)), ref=(1,) * L)
+    b = kernel.Problem(Space(L, 3, charges=[Charge("N", 2 * L, [0, 2, 4])]),
+                       a.perturbations, diagonal=a.diagonal, ed=a.ed,
+                       model_space=a.model_space)
+    assert a.solve(4) == b.solve(4)
+
+
+def test_a_charge_outside_its_reachable_range_is_refused():
+    sp = Space(4, 2, n=9)
+    with pytest.raises(ValueError, match="reachable range"):
+        kernel.Problem(sp, [[nothing(sp)]],
+                       model_space=[((1, 1, 1, 1), 1)]).solve(1)
+
+
+def test_an_empty_sector_is_refused():
+    """In range, but carried by no state: only the count can tell."""
+    sp = Space(4, 2, charges=[Charge("N", 3, [0, 2])])
+    with pytest.raises(ValueError, match="sector is empty"):
+        kernel.Problem(sp, [[nothing(sp)]],
+                       model_space=[((1, 1, 0, 0), 1)]).solve(1)
+
+
+def test_more_charges_than_the_engine_packs_are_refused():
+    with pytest.raises(ValueError):
+        Space(4, 2, charges=[Charge("q%d" % k, 0, [0, 1])
+                             for k in range(MAX_CHARGES + 1)])
+
+
+def test_a_ranking_table_too_large_is_refused():
+    """A dense index wants a few global charges, not one constraint per site."""
+    sp = Space(20, 2, charges=[Charge("q%d" % k, 400, [0, 100])
+                               for k in range(4)])
+    with pytest.raises(ValueError, match="ranking table"):
+        kernel.Problem(sp, [[nothing(sp)]],
+                       model_space=[((1,) * 4 + (0,) * 16, 1)]).solve(1)

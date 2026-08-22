@@ -33,7 +33,8 @@ def apply_term(space, term, vec):
         if not c:
             continue
         if term.mask:
-            par = sum(st[k] for k in range(space.L) if term.mask >> k & 1)
+            par = sum(space.local_parity(k, st[k])
+                      for k in range(space.L) if term.mask >> k & 1)
             if par % 2:
                 c = -c
         ns = list(st)

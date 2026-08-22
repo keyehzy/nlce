@@ -68,7 +68,7 @@ It knows no physics, in keeping with the rest of the library. A model hands it
 
 | | |
 |---|---|
-| a state space | `L` sites, local dimension `d`, optionally a conserved total |
+| a state space | `L` sites of local dimension `d`, the conserved charges cutting a sector out of them, and a fermionic grading |
 | a diagonal | rational couplings times integer-valued operators |
 | perturbations | `V_0 .. V_{K-1}`, the expansion running in `g_0 .. g_{K-1}` |
 | a model space | `m` vectors, and the energy `E_D` they are degenerate at |
@@ -88,14 +88,32 @@ Operators are **data**, not callbacks -- a callback per matrix element would
 give back everything the modular arithmetic wins. Each term is a support, a
 table over the support configuration, and a parity mask:
 
-    element = table[config] * (-1)^(parity of the occupations under the mask)
+    element = table[config] * (-1)^(parity of the local states under the mask)
 
 That factorization is exact for any product of fermionic operators, where the
 mask is the Jordan-Wigner string, and the mask is zero for bosons and spins. So
 the three differ only in the mask and the local dimension.
+
+What a digit *means* is three separate tables, because they vary
+independently: the additive charges it carries, its fermionic parity, and
+nothing else. A charge is an integer table `q(site, digit)` with a conserved
+total, optionally modulo `M`, and fixing them is what makes the sector rank
+into a dense contiguous range -- which is what lets a flat array replace a hash
+map. So `(N_up, N_down)` puts spinful Hubbard on `d = 4` *physical* sites
+rather than `2L` unrelated orbitals, particle number plus dipole moment reaches
+fractonic models, and a `Z_2` label holds a pairing Hamiltonian in one parity
+sector. The grading is separate because the local ordering that makes the
+charges natural need not make parity the digit modulo two -- it does for
+`|0>, |up>, |up down>, |down>`, and no ordering of the three t-J states can.
+
+A dense index of this kind wants a few global charges; one constraint per site
+would explode it, and the engine says so rather than trying.
+
 `tests/test_operators.py` checks the fermionic case against explicit
-anticommutation; `tests/test_kernel.py` runs bosons, spins and fermions against
-`tests/reference_series.py`, the same recursion in exact rationals.
+anticommutation, including two fermion modes packed into one site;
+`tests/test_kernel.py` runs bosons, spins, spinless and spinful fermions,
+dipole conservation and a parity sector against `tests/reference_series.py`,
+the same recursion in exact rationals.
 
 The extension is built at install time and there is no fallback. See
 `nlce/core/kernel.py` for the API and `nlce_triangular/pt.py` for a worked

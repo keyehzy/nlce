@@ -3,7 +3,8 @@
 //
 // Nothing here knows a Hamiltonian.  A caller supplies
 //
-//     a state space   L sites, local dimension d, optionally a conserved total
+//     a state space   L sites of local dimension d, the conserved charges that
+//                     cut a sector out of them, and a fermionic grading
 //     a diagonal      sum_k (rational coupling) * (integer-valued operator)
 //     perturbations   V_0 .. V_{K-1}, the expansion being in g_0 .. g_{K-1}
 //     a model space   m basis vectors, and the energy E_D they are degenerate at
@@ -19,11 +20,23 @@
 //
 //     (support, table over the support configuration, parity mask)
 //
-// and the matrix element is table[config] times (-1)^(parity of the occupations
-// under the mask).  That factorization is exact for any product of fermionic
-// creation and annihilation operators -- the mask is the Jordan-Wigner string,
-// derived by counting operators to the right of each site -- and the mask is
-// zero for bosons and spins.  See tests/test_operators.py.
+// and the matrix element is table[config] times (-1)^(parity of the local
+// states under the mask).  That factorization is exact for any product of
+// fermionic creation and annihilation operators -- the mask is the
+// Jordan-Wigner string, derived by counting operators to the right of each
+// site -- and the mask is zero for bosons and spins.  See
+// tests/test_operators.py.
+//
+// Three properties of a local state are kept apart, because they vary
+// independently:
+//
+//     the digit      which of the d local states it is, and nothing more
+//     the charges    its additive Abelian quantum numbers, q_a(i, n)
+//     the parity     its fermionic grading, p(i, n)
+//
+// Nothing in the recursion below reads any of them.  They exist so that the
+// state space can be cut down to one symmetry sector, which is what makes the
+// ranking dense; see `Space`.
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -49,9 +62,16 @@
 #define KER_MEMORY -5
 #define KER_OVERFLOW -6
 #define KER_TRANSPOSE -7
+#define KER_COLLIDE -8
 
 #define KER_MAX_SUPPORT 4
 #define KER_MAX_PARAMS 4
+#define KER_MAX_CHARGES 4
+
+// entries the suffix-count tables may occupy, L * (residuals) * d of them.
+// The bound grows as the product of the charge ranges, so two or three global
+// charges are cheap and one constraint per site is not; see the module docs.
+#define KER_MAX_TABLE (uint64_t(1) << 24)
 
 typedef uint64_t State;
 
@@ -71,17 +91,64 @@ static inline ulong mod_si(int64_t x, const nmod_t &mod) {
 // state space
 // ---------------------------------------------------------------------------
 
-// L digits in [0, d), packed `bits` to a site, optionally summing to N.  When N
-// is fixed the states are bounded compositions and rank into a dense range,
-// which is what lets a flat uint32 array replace a hash map; the per-site
-// contribution to the rank is tabulated so that ranking costs L-1 lookups.
-// d = 2 with N fixed gives the combinadic ranking of occupied-site subsets, so
-// hard-core bosons, spins and fermions share this code with soft-core bosons.
+// One additive Abelian quantum number: an integer table q(i, n) over the sites
+// and the local states, and the value the sector holds it at.  A modulus makes
+// it a Z_M label instead of an exact integer.  Particle number, magnetization,
+// species populations, dipole moment and fermion parity are all of this shape,
+// and so is any sum of them.
+struct ChargeSpec {
+    std::string name;
+    int64_t target = 0;
+    int modulus = 0;                   // 0 = exact
+    std::vector<int32_t> val;          // [site * d + digit], as given
+};
+
+// L digits in [0, d), packed `bits` to a site, cut down to the sector where
+// every conserved charge takes its prescribed value.
+//
+// The states of a sector rank into a dense contiguous range, which is what
+// lets a flat uint32 array replace a hash map.  The ranking is lexicographic
+// and reads off a suffix-count table: cnt(i, Q) counts the ways to fill sites
+// i..L-1 carrying the residual charge vector Q, so
+//
+//     rank += sum_{t < n} cnt(i+1, Q - q(i, t)),    Q -= q(i, n)
+//
+// walking the digits left to right.  Those partial sums are tabulated, so
+// ranking a state costs L lookups whatever the charges are.
+//
+// Three indexing strategies share that interface:
+//
+//     radix    no charges; the rank is just the mixed-radix digit string
+//     sum      one exact charge with q(i, n) = n, the bounded compositions the
+//              engine started life on, and still the common case
+//     charge   several charges, exact or modular, site-dependent tables
+//
+// The last two build the same table; only the loop that walks it differs, and
+// `sum` keeps its residual in a register and can stop one site early, since
+// q(i, n) = n determines the final digit.
+//
+// Fermionic grading is a separate table p(i, n), because the local ordering
+// that makes the charges natural need not make parity the digit modulo two:
+// the d = 4 Hubbard site |0>, |up>, |up down>, |down> happens to, and the
+// three-state t-J site |0>, |up>, |down> cannot.
 struct Space {
-    int L = 0, d = 2, bits = 1, N = -1;
-    uint64_t nranks = 0;
-    std::vector<uint64_t> off;         // [(site * (N+1) + left) * d + digit]
+    enum Kind { RADIX, SUM, CHARGE };
+
+    int L = 0, d = 2, bits = 1, nch = 0;
+    Kind kind = RADIX;
+    std::vector<ChargeSpec> ch;
+    std::string err;
+
+    std::vector<int32_t> qs;           // [(charge * L + site) * d + digit], shifted
+    std::vector<int32_t> tgt;          // residual to place, in [0, wid)
+    std::vector<int32_t> wid;          // residual alphabet per charge
+    std::vector<uint64_t> wstride;
+    uint64_t W = 1;                    // residual vectors, product of wid
+
+    std::vector<uint8_t> par;          // [site * d + digit]; empty = digit & 1
+    std::vector<uint64_t> off;         // [(site * W + residual) * d + digit]
     std::vector<uint32_t> slot;
+    uint64_t nranks = 0;
     static constexpr uint32_t NOSLOT = 0xffffffffu;
 
     inline int digit(State s, int i) const {
@@ -91,55 +158,72 @@ struct Space {
         State m = ((State(1) << bits) - 1) << (bits * i);
         return (s & ~m) | (State(n) << (bits * i));
     }
+    inline int parity(int i, int n) const {
+        return par.empty() ? (n & 1) : int(par[size_t(i) * d + n]);
+    }
 
-    bool init(int L_, int d_, int N_) {
-        L = L_;
-        d = d_;
-        N = N_;
+    inline void decode(uint64_t r, int32_t *res) const {
+        for (int a = 0; a < nch; a++)
+            res[a] = int32_t((r / wstride[a]) % uint64_t(wid[a]));
+    }
+
+    // The residual left after placing digit n at site i, encoded; -1 when an
+    // exact charge would go negative, which no completion of the state can
+    // undo.  Modular residuals wrap instead.
+    inline int64_t step(const int32_t *res, int i, int n) const {
+        uint64_t e = 0;
+        for (int a = 0; a < nch; a++) {
+            int32_t v = res[a] - qs[(size_t(a) * L + i) * d + n];
+            if (v < 0) {
+                if (!ch[a].modulus) return -1;
+                v += wid[a];
+            }
+            e += uint64_t(v) * wstride[a];
+        }
+        return int64_t(e);
+    }
+
+    // `L`, `d`, `ch` and `par` are set by the caller; this derives the rest.
+    // Failure leaves a sentence in `err` saying which space was refused and
+    // why, since a state space that cannot be indexed is a modelling mistake
+    // rather than an internal error.
+    bool build() {
         bits = 1;
-        while ((1 << bits) < d) bits++;
-        if (int64_t(bits) * L > 64) return false;
-
-        if (N < 0) {                                   // unconstrained
+        while (bits < 64 && (uint64_t(1) << bits) < uint64_t(d)) bits++;
+        if (int64_t(bits) * L > 64) {
+            err = "state space too wide to pack: " + std::to_string(L) +
+                  " sites need " + std::to_string(bits) + " bits each";
+            return false;
+        }
+        nch = int(ch.size());
+        if (nch == 0) {
+            kind = RADIX;
             nranks = 1;
             for (int i = 0; i < L; i++) {
-                if (nranks > (uint64_t(1) << 33) / uint64_t(d)) return false;
+                if (nranks > (uint64_t(1) << 33) / uint64_t(d)) {
+                    err = "unconstrained state space too large to index";
+                    return false;
+                }
                 nranks *= uint64_t(d);
             }
-        } else {
-            // cnt[m][S] = number of m-digit words in [0,d) summing to S
-            size_t w = size_t(N) + 1;
-            std::vector<uint64_t> cnt(w * (size_t(L) + 1), 0);
-            cnt[0] = 1;                                 // m = 0, S = 0
-            for (int m = 1; m <= L; m++)
-                for (int S = 0; S <= N; S++) {
-                    uint64_t a = 0;
-                    for (int t = 0; t < d && t <= S; t++)
-                        a += cnt[size_t(m - 1) * w + (S - t)];
-                    cnt[size_t(m) * w + S] = a;
-                }
-            off.assign(size_t(L) * w * size_t(d), 0);
-            for (int i = 0; i + 1 < L; i++) {
-                int rest = L - i - 1;
-                for (int S = 0; S <= N; S++) {
-                    uint64_t a = 0;
-                    // choosing digit n at site i leaves S-n bosons for the
-                    // `rest` sites after it
-                    for (int n = 0; n < d; n++) {
-                        off[(size_t(i) * w + S) * d + n] = a;
-                        if (n <= S) a += cnt[size_t(rest) * w + (S - n)];
-                    }
-                }
-            }
-            nranks = cnt[size_t(L) * w + N];
+            slot.assign(size_t(nranks), NOSLOT);
+            return true;
         }
-        if (nranks > (uint64_t(1) << 33)) return false;
-        slot.assign(size_t(nranks), NOSLOT);
+        if (!normalize() || !tabulate()) return false;
+
+        kind = CHARGE;
+        if (nch == 1 && ch[0].modulus == 0) {
+            bool plain = true;
+            for (int i = 0; i < L && plain; i++)
+                for (int n = 0; n < d; n++)
+                    if (qs[size_t(i) * d + n] != n) { plain = false; break; }
+            if (plain) kind = SUM;
+        }
         return true;
     }
 
     inline uint64_t rank(State s) const {
-        if (N < 0) {
+        if (kind == RADIX) {
             uint64_t r = 0, pw = 1;
             for (int i = 0; i < L; i++) {
                 r += uint64_t(digit(s, i)) * pw;
@@ -147,15 +231,160 @@ struct Space {
             }
             return r;
         }
+        if (kind == SUM) {
+            uint64_t r = 0;
+            int S = tgt[0];
+            for (int i = 0; i + 1 < L; i++) {
+                int n = digit(s, i);
+                r += off[(size_t(i) * W + size_t(S)) * d + n];
+                S -= n;
+            }
+            return r;
+        }
+        int32_t res[KER_MAX_CHARGES];
+        for (int a = 0; a < nch; a++) res[a] = tgt[a];
         uint64_t r = 0;
-        size_t w = size_t(N) + 1;
-        int S = N;
-        for (int i = 0; i + 1 < L; i++) {
+        for (int i = 0; i < L; i++) {
             int n = digit(s, i);
-            r += off[(size_t(i) * w + S) * d + n];
-            S -= n;
+            uint64_t e = 0;
+            for (int a = 0; a < nch; a++) e += uint64_t(res[a]) * wstride[a];
+            r += off[(size_t(i) * W + e) * d + n];
+            // a state outside the sector would drive a residual negative; wrap
+            // it rather than index out of the table, and let the caller see a
+            // rank that simply holds no slot
+            for (int a = 0; a < nch; a++) {
+                int32_t v = res[a] - qs[(size_t(a) * L + i) * d + n];
+                res[a] = v < 0 ? v + wid[a] : v;
+            }
         }
         return r;
+    }
+
+    // The two operations everything downstream needs of an index.
+    inline uint32_t lookup(State s) const {
+        uint64_t r = rank(s);
+        return r < nranks ? slot[r] : NOSLOT;
+    }
+    // The index of s, interning it at `next` if it is new.
+    inline uint32_t intern(State s, uint32_t next) {
+        uint64_t r = rank(s);
+        if (r >= nranks) return NOSLOT;
+        if (slot[r] == NOSLOT) slot[r] = next;
+        return slot[r];
+    }
+
+private:
+    // Shift each exact charge by its per-site minimum, so that residuals are
+    // non-negative and can index a table; the sector is unchanged.  Modular
+    // charges are reduced into [0, M) instead.
+    bool normalize() {
+        qs.assign(size_t(nch) * L * d, 0);
+        tgt.assign(size_t(nch), 0);
+        wid.assign(size_t(nch), 1);
+        wstride.assign(size_t(nch), 1);
+        for (int a = 0; a < nch; a++) {
+            const ChargeSpec &c = ch[a];
+            if (c.modulus) {
+                int M = c.modulus;
+                for (int i = 0; i < L; i++)
+                    for (int n = 0; n < d; n++)
+                        qs[(size_t(a) * L + i) * d + n] =
+                            int32_t(((c.val[size_t(i) * d + n] % M) + M) % M);
+                tgt[a] = int32_t(((c.target % M) + M) % M);
+                wid[a] = M;
+                continue;
+            }
+            int64_t lo = 0, hi = 0;
+            for (int i = 0; i < L; i++) {
+                int32_t mn = c.val[size_t(i) * d], mx = mn;
+                for (int n = 1; n < d; n++) {
+                    mn = std::min(mn, c.val[size_t(i) * d + n]);
+                    mx = std::max(mx, c.val[size_t(i) * d + n]);
+                }
+                for (int n = 0; n < d; n++)
+                    qs[(size_t(a) * L + i) * d + n] = c.val[size_t(i) * d + n] - mn;
+                lo += mn;
+                hi += mx;
+            }
+            if (c.target < lo || c.target > hi) {
+                err = "no state carries " + c.name + " = " +
+                      std::to_string(c.target) + "; the reachable range is [" +
+                      std::to_string(lo) + ", " + std::to_string(hi) + "]";
+                return false;
+            }
+            // the residual is what indexes the table, so its range is bounded
+            // by the same budget, and checking here keeps the narrowing safe
+            if (c.target - lo >= int64_t(KER_MAX_TABLE)) { too_big(); return false; }
+            tgt[a] = int32_t(c.target - lo);
+            wid[a] = tgt[a] + 1;
+        }
+
+        W = 1;
+        for (int a = 0; a < nch; a++) {
+            wstride[a] = W;
+            if (W > KER_MAX_TABLE / uint64_t(wid[a])) { too_big(); return false; }
+            W *= uint64_t(wid[a]);
+        }
+        if (W > KER_MAX_TABLE / (uint64_t(L) * uint64_t(d))) {
+            too_big();
+            return false;
+        }
+        return true;
+    }
+
+    void too_big() {
+        err = "the charge ranges need a ranking table of over " +
+              std::to_string(KER_MAX_TABLE) + " entries; a dense index wants a "
+              "few global charges, not one constraint per site";
+    }
+
+    bool tabulate() {
+        // cnt[i][Q] = ways to fill sites i..L-1 carrying the residual Q
+        std::vector<uint64_t> cnt(size_t(L + 1) * W, 0);
+        cnt[size_t(L) * W] = 1;
+        std::vector<int32_t> res(size_t(nch), 0);
+        for (int i = L - 1; i >= 0; i--)
+            for (uint64_t r = 0; r < W; r++) {
+                decode(r, res.data());
+                uint64_t a = 0;
+                for (int n = 0; n < d; n++) {
+                    int64_t e = step(res.data(), i, n);
+                    if (e >= 0) a += cnt[size_t(i + 1) * W + uint64_t(e)];
+                }
+                cnt[size_t(i) * W + r] = a;
+            }
+
+        off.assign(size_t(L) * W * size_t(d), 0);
+        for (int i = 0; i < L; i++)
+            for (uint64_t r = 0; r < W; r++) {
+                decode(r, res.data());
+                uint64_t a = 0;
+                for (int n = 0; n < d; n++) {
+                    off[(size_t(i) * W + r) * d + n] = a;
+                    int64_t e = step(res.data(), i, n);
+                    if (e >= 0) a += cnt[size_t(i + 1) * W + uint64_t(e)];
+                }
+            }
+
+        uint64_t t0 = 0;
+        for (int a = 0; a < nch; a++) t0 += uint64_t(tgt[a]) * wstride[a];
+        nranks = cnt[t0];
+        if (nranks == 0) {
+            err = "the sector is empty: no state carries";
+            for (int a = 0; a < nch; a++)
+                err += (a ? " and " : " ") + ch[a].name + " = " +
+                       std::to_string(ch[a].target) +
+                       (ch[a].modulus ? " mod " + std::to_string(ch[a].modulus)
+                                      : std::string());
+            return false;
+        }
+        if (nranks > (uint64_t(1) << 33)) {
+            err = "the sector holds " + std::to_string(nranks) +
+                  " states, too many to index";
+            return false;
+        }
+        slot.assign(size_t(nranks), NOSLOT);
+        return true;
     }
 };
 
@@ -184,22 +413,21 @@ static inline int local_config(const Space &sp, const Term &t, State s) {
     return idx;
 }
 
+// (-1)^(number of odd-parity sites under the mask).  With the default grading
+// on a one-bit site the digits are the parities, and the whole string is one
+// popcount; anything else walks the masked sites and reads the table.
 static inline int mask_sign(const Space &sp, uint64_t mask, State s) {
     if (!mask) return 1;
-    int par;
-    if (sp.bits == 1) {
-        par = __builtin_popcountll(s & mask) & 1;
-    } else {
-        int acc = 0;
-        uint64_t m = mask;
-        while (m) {
-            int k = __builtin_ctzll(m);
-            m &= m - 1;
-            acc += sp.digit(s, k);
-        }
-        par = acc & 1;
+    if (sp.bits == 1 && sp.par.empty())
+        return (__builtin_popcountll(s & mask) & 1) ? -1 : 1;
+    int acc = 0;
+    uint64_t m = mask;
+    while (m) {
+        int k = __builtin_ctzll(m);
+        m &= m - 1;
+        acc += sp.parity(k, sp.digit(s, k));
     }
-    return par ? -1 : 1;
+    return (acc & 1) ? -1 : 1;
 }
 
 // destination and coefficient of one term on one state; false when it kills it
@@ -233,22 +461,22 @@ struct Basis {
 // A rank that is not injective merges distinct states, which shows up as a
 // plausible but wrong series rather than as a crash, so the one comparison it
 // costs on the insert path is worth paying.
-static inline int intern(Space &sp, Basis &b, State s) {
-    uint64_t r = sp.rank(s);
-    uint32_t slot = sp.slot[r];
-    if (slot == Space::NOSLOT) {
-        if (b.states.size() >= Space::NOSLOT - 1) return KER_MEMORY;
-        sp.slot[r] = uint32_t(b.states.size());
+static inline int add_state(Space &sp, Basis &b, State s) {
+    if (b.states.size() >= Space::NOSLOT - 1) return KER_MEMORY;
+    uint32_t next = uint32_t(b.states.size());
+    uint32_t idx = sp.intern(s, next);
+    if (idx == Space::NOSLOT) return KER_COLLIDE;
+    if (idx == next) {
         b.states.push_back(s);
         return KER_OK;
     }
-    return b.states[slot] == s ? KER_OK : KER_OVERFLOW;
+    return b.states[idx] == s ? KER_OK : KER_COLLIDE;
 }
 
 static int build_basis(Space &sp, const std::vector<Operator> &pert,
                        const std::vector<State> &seeds, int depth, Basis &b) {
     for (State s : seeds) {
-        int err = intern(sp, b, s);
+        int err = add_state(sp, b, s);
         if (err != KER_OK) return err;
     }
     b.layer_end.push_back(uint32_t(b.states.size()));
@@ -262,7 +490,7 @@ static int build_basis(Space &sp, const std::vector<Operator> &pert,
                     State ns;
                     int32_t c;
                     if (!term_apply(sp, t, st, &ns, &c)) continue;
-                    int err = intern(sp, b, ns);
+                    int err = add_state(sp, b, ns);
                     if (err != KER_OK) return err;
                 }
         }
@@ -304,7 +532,7 @@ static void build_csr(const Space &sp, const Operator &op, const Basis &b,
         int32_t c;
         for (const Term &t : op.terms) {
             if (!term_apply(sp, t, b.states[i], &ns, &c)) continue;
-            h.dst.push_back(sp.slot[sp.rank(ns)]);
+            h.dst.push_back(sp.lookup(ns));
             h.coef.push_back(c);
         }
         h.row_ptr.push_back(h.dst.size());
@@ -337,7 +565,7 @@ static void apply_op(const Space &sp, const Operator &op, const Csr *h,
             if (!term_apply(sp, t, st, &ns, &c)) continue;
             // an observable may leave the basis, where the vector it will be
             // contracted against is zero; a perturbation never does
-            uint32_t dj = sp.slot[sp.rank(ns)];
+            uint32_t dj = sp.lookup(ns);
             if (dj == Space::NOSLOT) continue;
             acc[dj] = nmod_add(acc[dj], nmod_mul(a, mod_si(c, mod), mod), mod);
         }
@@ -461,7 +689,7 @@ static bool solve_prime(const Problem &pr, const Basis &b,
     }
 
     std::vector<char> inP(N, 0);
-    for (State s : pr.pstates) inP[sp.slot[sp.rank(s)]] = 1;
+    for (State s : pr.pstates) inP[sp.lookup(s)] = 1;
 
     std::vector<ulong> rec(N, 0);
     for (size_t i = 0; i < N; i++) {
@@ -481,7 +709,7 @@ static bool solve_prime(const Problem &pr, const Basis &b,
             psi[size_t(j) * nk + t].assign(b.layer_end[keys.depth[t]], 0);
     int zero = keys.find(std::vector<int>(K, 0));
     for (int j = 0; j < m; j++)
-        psi[size_t(j) * nk + zero][sp.slot[sp.rank(pr.pstates[j])]] =
+        psi[size_t(j) * nk + zero][sp.lookup(pr.pstates[j])] =
             pr.psign[j] > 0 ? 1 % p : nmod_neg(1 % p, mod);
 
     // h[i][j][key]
@@ -508,7 +736,7 @@ static bool solve_prime(const Problem &pr, const Basis &b,
             }
 
             for (int i = 0; i < m; i++) {
-                ulong v = acc[sp.slot[sp.rank(pr.pstates[i])]];
+                ulong v = acc[sp.lookup(pr.pstates[i])];
                 h[(size_t(i) * m + j) * nk + t] =
                     pr.psign[i] > 0 ? v : nmod_neg(v, mod);
             }
@@ -640,7 +868,7 @@ static bool solve_prime_expect(const ExpectProblem &ep, const Basis &b,
         if (den == 0) return false;
         cmod[k] = nmod_mul(mod_si(pr.cnum[k], mod), n_invmod(den, p), mod);
     }
-    uint32_t ref_idx = sp.slot[sp.rank(pr.pstates[0])];
+    uint32_t ref_idx = sp.lookup(pr.pstates[0]);
 
     std::vector<ulong> rec(N, 0);
     for (size_t i = 0; i < N; i++) {
@@ -700,7 +928,7 @@ static bool solve_prime_expect(const ExpectProblem &ep, const Basis &b,
                         State ns;
                         int32_t c;
                         if (!term_apply(sp, t, st, &ns, &c)) continue;
-                        uint32_t d = sp.slot[sp.rank(ns)];
+                        uint32_t d = sp.lookup(ns);
                         if (d == Space::NOSLOT) continue;
                         ulong xc = nmod_mul(x, mod_si(c, mod), mod);
                         for (int a = 0; a + bb <= order; a++) {
@@ -800,7 +1028,7 @@ static int prepare(const Problem &pr, const Options &opt, int maxdepth,
         B = B / g * pr.cden[k];
     }
     std::vector<char> inP(N, 0);
-    for (State s : pr.pstates) inP[sp.slot[sp.rank(s)]] = 1;
+    for (State s : pr.pstates) inP[sp.lookup(s)] = 1;
     for (size_t i = 0; i < N; i++) {
         if (inP[i]) continue;
         int64_t num = pr.ednum * (B / pr.edden);
@@ -945,6 +1173,157 @@ static int run(const Problem &pr, const Options &opt, const Keys &keys,
 // Python glue
 // ---------------------------------------------------------------------------
 
+// An L-by-d integer table, flattened.  The Python side broadcasts a
+// site-independent table over the sites, so the shape is settled by here.
+static int parse_table(PyObject *obj, int L, int d, const char *what,
+                       std::vector<int32_t> &out) {
+    PyObject *seq = PySequence_Fast(obj, what);
+    if (!seq) return -1;
+    Py_ssize_t want = Py_ssize_t(L) * d;
+    if (PySequence_Fast_GET_SIZE(seq) != want) {
+        Py_DECREF(seq);
+        PyErr_Format(PyExc_ValueError, "%s must hold L * d = %zd entries", what,
+                     want);
+        return -1;
+    }
+    out.resize(size_t(want));
+    for (Py_ssize_t i = 0; i < want; i++) {
+        long v = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, i));
+        if (v == -1 && PyErr_Occurred()) { Py_DECREF(seq); return -1; }
+        if (v < INT32_MIN || v > INT32_MAX) {
+            Py_DECREF(seq);
+            PyErr_Format(PyExc_ValueError, "%s entry %ld does not fit in 32 bits",
+                         what, v);
+            return -1;
+        }
+        out[size_t(i)] = int32_t(v);
+    }
+    Py_DECREF(seq);
+    return 0;
+}
+
+// (L, d, [(name, target, modulus, values)], parity or None)
+static int parse_space(PyObject *obj, Space &sp) {
+    PyObject *ch_obj, *par_obj;
+    int L, d;
+    if (!PyArg_ParseTuple(obj, "iiOO", &L, &d, &ch_obj, &par_obj)) return -1;
+    if (L < 1 || d < 2) {
+        PyErr_SetString(PyExc_ValueError, "need L >= 1 and d >= 2");
+        return -1;
+    }
+    sp.L = L;
+    sp.d = d;
+
+    PyObject *seq = PySequence_Fast(ch_obj, "charges must be a sequence");
+    if (!seq) return -1;
+    Py_ssize_t k = PySequence_Fast_GET_SIZE(seq);
+    if (k > KER_MAX_CHARGES) {
+        Py_DECREF(seq);
+        PyErr_Format(PyExc_ValueError, "at most %d conserved charges",
+                     KER_MAX_CHARGES);
+        return -1;
+    }
+    sp.ch.resize(size_t(k));
+    for (Py_ssize_t a = 0; a < k; a++) {
+        const char *name;
+        long long target;
+        int modulus;
+        PyObject *vals;
+        if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(seq, a), "sLiO", &name,
+                              &target, &modulus, &vals)) {
+            Py_DECREF(seq);
+            return -1;
+        }
+        if (modulus < 0 || modulus == 1) {
+            Py_DECREF(seq);
+            PyErr_Format(PyExc_ValueError,
+                         "charge %s: a modulus must be 0 (exact) or at least 2",
+                         name);
+            return -1;
+        }
+        ChargeSpec &c = sp.ch[size_t(a)];
+        c.name = name;
+        c.target = int64_t(target);
+        c.modulus = modulus;
+        if (parse_table(vals, L, d, "charge values", c.val)) {
+            Py_DECREF(seq);
+            return -1;
+        }
+    }
+    Py_DECREF(seq);
+
+    if (par_obj != Py_None) {
+        std::vector<int32_t> p;
+        if (parse_table(par_obj, L, d, "parity", p)) return -1;
+        bool plain = true;
+        for (int i = 0; i < L; i++)
+            for (int n = 0; n < d; n++) {
+                int32_t v = p[size_t(i) * d + n];
+                if (v != 0 && v != 1) {
+                    PyErr_SetString(PyExc_ValueError,
+                                    "a local parity must be 0 or 1");
+                    return -1;
+                }
+                if (v != (n & 1)) plain = false;
+            }
+        // the default grading needs no table, and its absence is what lets the
+        // Jordan-Wigner string stay a popcount
+        if (!plain) {
+            sp.par.resize(p.size());
+            for (size_t i = 0; i < p.size(); i++) sp.par[i] = uint8_t(p[i]);
+        }
+    }
+
+    if (!sp.build()) {
+        PyErr_SetString(PyExc_ValueError, sp.err.c_str());
+        return -1;
+    }
+    return 0;
+}
+
+// "(1, 0)", the way the caller wrote the configuration
+static std::string fmt_config(const Space &sp, int nsup, int idx) {
+    std::string s = "(";
+    for (int b = 0; b < nsup; b++) {
+        if (b) s += ", ";
+        s += std::to_string(idx % sp.d);
+        idx /= sp.d;
+    }
+    return s + ")";
+}
+
+// A term that changes a conserved charge leaves the sector, and its
+// destination would be ranked against the wrong table -- silently, since the
+// rank of a state carrying the wrong charge is still a number.
+static int check_conserved(const Space &sp, const Term &t, int want) {
+    for (int a = 0; a < sp.nch; a++) {
+        const ChargeSpec &c = sp.ch[a];
+        for (int i = 0; i < want; i++) {
+            if (t.out[i] < 0) continue;
+            int64_t before = 0, after = 0;
+            int x = i, y = t.out[i];
+            for (int q = 0; q < t.nsup; q++) {
+                before += c.val[size_t(t.sup[q]) * sp.d + x % sp.d];
+                after += c.val[size_t(t.sup[q]) * sp.d + y % sp.d];
+                x /= sp.d;
+                y /= sp.d;
+            }
+            int64_t diff = before - after;
+            if (c.modulus) diff %= c.modulus;
+            if (!diff) continue;
+            std::string src = fmt_config(sp, t.nsup, i);
+            std::string dst = fmt_config(sp, t.nsup, t.out[i]);
+            PyErr_Format(PyExc_ValueError,
+                         "term violates the conserved charge %s: the support "
+                         "configuration %s carries %lld but its image %s "
+                         "carries %lld", c.name.c_str(), src.c_str(),
+                         (long long)before, dst.c_str(), (long long)after);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int parse_term(PyObject *obj, const Space &sp, Term &t) {
     PyObject *sup, *out, *coef;
     unsigned long long mask;
@@ -1006,28 +1385,7 @@ static int parse_term(PyObject *obj, const Space &sp, Term &t) {
     Py_DECREF(os);
     Py_DECREF(cs);
 
-    // A term that changes the conserved total leaves the state space, and its
-    // destination would be ranked against the wrong table -- silently, since
-    // the rank of a state with the wrong total is still a number.
-    if (sp.N >= 0) {
-        for (int i = 0; i < want; i++) {
-            if (t.out[i] < 0) continue;
-            int a = 0, bsum = 0, x = i, y = t.out[i];
-            for (int q = 0; q < t.nsup; q++) {
-                a += x % sp.d;
-                bsum += y % sp.d;
-                x /= sp.d;
-                y /= sp.d;
-            }
-            if (a != bsum) {
-                PyErr_Format(PyExc_ValueError,
-                             "term does not conserve the total: configuration "
-                             "%d sums to %d and its image to %d", i, a, bsum);
-                return -1;
-            }
-        }
-    }
-    return 0;
+    return check_conserved(sp, t, want);
 }
 
 static int parse_operator(PyObject *obj, const Space &sp, Operator &op) {
@@ -1053,7 +1411,7 @@ static int parse_state(PyObject *obj, const Space &sp, State *s) {
         return -1;
     }
     State v = 0;
-    int total = 0;
+    std::vector<int64_t> tot(size_t(sp.nch), 0);
     for (int i = 0; i < sp.L; i++) {
         long n = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, i));
         if (n < 0 || n >= sp.d) {
@@ -1062,12 +1420,26 @@ static int parse_state(PyObject *obj, const Space &sp, State *s) {
             return -1;
         }
         v = sp.put(v, i, int(n));
-        total += int(n);
+        for (int a = 0; a < sp.nch; a++)
+            tot[size_t(a)] += sp.ch[a].val[size_t(i) * sp.d + n];
     }
     Py_DECREF(seq);
-    if (sp.N >= 0 && total != sp.N) {
-        PyErr_Format(PyExc_ValueError,
-                     "state sums to %d, not the conserved total %d", total, sp.N);
+
+    for (int a = 0; a < sp.nch; a++) {
+        const ChargeSpec &c = sp.ch[a];
+        int64_t diff = tot[size_t(a)] - c.target;
+        if (c.modulus) diff %= c.modulus;
+        if (!diff) continue;
+        if (c.modulus)
+            PyErr_Format(PyExc_ValueError,
+                         "state carries %s = %lld, not %lld modulo %d",
+                         c.name.c_str(), (long long)tot[size_t(a)],
+                         (long long)c.target, c.modulus);
+        else
+            PyErr_Format(PyExc_ValueError,
+                         "state carries %s = %lld, not the conserved value %lld",
+                         c.name.c_str(), (long long)tot[size_t(a)],
+                         (long long)c.target);
         return -1;
     }
     *s = v;
@@ -1122,25 +1494,24 @@ static int parse_channels(PyObject *diag_obj, PyObject *coup_obj, Problem &pr) {
 }
 
 PyDoc_STRVAR(solve_doc,
-"solve(L, d, n, perturbations, diagonal, couplings, ed, model_space, order,\n"
+"solve(space, perturbations, diagonal, couplings, ed, model_space, order,\n"
 "      maxdeg, mode, prime_bits, max_primes, csr_budget_gb) -> (blocks, report)\n"
 "\n"
-"Graded Rayleigh-Schroedinger series, solved multimodularly.  Wrapped by\n"
-"nlce.core.kernel, which is the intended caller and documents the arguments.");
+"Graded Rayleigh-Schroedinger series, solved multimodularly.  `space` is\n"
+"(L, d, charges, parity); wrapped by nlce.core.kernel, which is the intended\n"
+"caller and documents the arguments.");
 
 static PyObject *py_solve(PyObject *self, PyObject *args) {
-    int L, d, n, order, maxdeg;
-    PyObject *pert_obj, *diag_obj, *coup_obj, *ed_obj, *ms_obj;
+    int order, maxdeg;
+    PyObject *sp_obj, *pert_obj, *diag_obj, *coup_obj, *ed_obj, *ms_obj;
     Options opt;
-    if (!PyArg_ParseTuple(args, "iiiOOOOOiiiiid", &L, &d, &n, &pert_obj,
-                          &diag_obj, &coup_obj, &ed_obj, &ms_obj, &order,
-                          &maxdeg, &opt.mode, &opt.prime_bits, &opt.max_primes,
+    if (!PyArg_ParseTuple(args, "OOOOOOiiiiid", &sp_obj, &pert_obj, &diag_obj,
+                          &coup_obj, &ed_obj, &ms_obj, &order, &maxdeg,
+                          &opt.mode, &opt.prime_bits, &opt.max_primes,
                           &opt.csr_budget_gb))
         return nullptr;
 
     Problem pr;
-    if (L < 1 || d < 2)
-        return PyErr_Format(PyExc_ValueError, "need L >= 1 and d >= 2");
     if (order < 0 || maxdeg < 0)
         return PyErr_Format(PyExc_ValueError, "order and maxdeg must be >= 0");
     if (opt.prime_bits < 3 || opt.prime_bits > 62)
@@ -1149,10 +1520,7 @@ static PyObject *py_solve(PyObject *self, PyObject *args) {
         return PyErr_Format(PyExc_ValueError, "max_primes must be positive");
     if (opt.mode < 0 || opt.mode > 2)
         return PyErr_Format(PyExc_ValueError, "mode must be 0, 1 or 2");
-    if (!pr.sp.init(L, d, n))
-        return PyErr_Format(PyExc_ValueError,
-                            "state space too large to index: L=%d d=%d n=%d",
-                            L, d, n);
+    if (parse_space(sp_obj, pr.sp)) return nullptr;
 
     PyObject *seq = PySequence_Fast(pert_obj, "perturbations must be a sequence");
     if (!seq) return nullptr;
@@ -1220,6 +1588,10 @@ static PyObject *py_solve(PyObject *self, PyObject *args) {
     case KER_OVERFLOW:
         return PyErr_Format(PyExc_RuntimeError,
                             "integer overflow in the diagonal channels");
+    case KER_COLLIDE:
+        return PyErr_Format(PyExc_RuntimeError,
+                            "two distinct states share a rank: the state-space "
+                            "index is not injective");
     default:
         return PyErr_NoMemory();
     }
@@ -1266,7 +1638,7 @@ static PyObject *py_solve(PyObject *self, PyObject *args) {
 }
 
 PyDoc_STRVAR(expectations_doc,
-"expectations(L, d, n, pert, pert_t, diagonal, couplings, ed, ref, observables,\n"
+"expectations(space, pert, pert_t, diagonal, couplings, ed, ref, observables,\n"
 "             order, mode, prime_bits, max_primes, csr_budget_gb)\n"
 "        -> (energy, values, report)\n"
 "\n"
@@ -1276,18 +1648,16 @@ PyDoc_STRVAR(expectations_doc,
 "Wrapped by nlce.core.kernel.");
 
 static PyObject *py_expectations(PyObject *self, PyObject *args) {
-    int L, d, n, order;
-    PyObject *pert_obj, *pert_t_obj, *diag_obj, *coup_obj, *ed_obj, *ref_obj,
-        *obs_obj;
+    int order;
+    PyObject *sp_obj, *pert_obj, *pert_t_obj, *diag_obj, *coup_obj, *ed_obj,
+        *ref_obj, *obs_obj;
     Options opt;
-    if (!PyArg_ParseTuple(args, "iiiOOOOOOOiiiid", &L, &d, &n, &pert_obj,
+    if (!PyArg_ParseTuple(args, "OOOOOOOOiiiid", &sp_obj, &pert_obj,
                           &pert_t_obj, &diag_obj, &coup_obj, &ed_obj, &ref_obj,
                           &obs_obj, &order, &opt.mode, &opt.prime_bits,
                           &opt.max_primes, &opt.csr_budget_gb))
         return nullptr;
 
-    if (L < 1 || d < 2)
-        return PyErr_Format(PyExc_ValueError, "need L >= 1 and d >= 2");
     if (order < 0) return PyErr_Format(PyExc_ValueError, "order must be >= 0");
     if (opt.prime_bits < 3 || opt.prime_bits > 62)
         return PyErr_Format(PyExc_ValueError, "prime_bits must be in [3, 62]");
@@ -1298,10 +1668,7 @@ static PyObject *py_expectations(PyObject *self, PyObject *args) {
 
     ExpectProblem ep;
     Problem &pr = ep.pr;
-    if (!pr.sp.init(L, d, n))
-        return PyErr_Format(PyExc_ValueError,
-                            "state space too large to index: L=%d d=%d n=%d",
-                            L, d, n);
+    if (parse_space(sp_obj, pr.sp)) return nullptr;
 
     pr.pert.resize(2);
     if (parse_operator(pert_obj, pr.sp, pr.pert[0])) return nullptr;
@@ -1369,6 +1736,10 @@ static PyObject *py_expectations(PyObject *self, PyObject *args) {
     case KER_OVERFLOW:
         return PyErr_Format(PyExc_RuntimeError,
                             "integer overflow in the diagonal channels");
+    case KER_COLLIDE:
+        return PyErr_Format(PyExc_RuntimeError,
+                            "two distinct states share a rank: the state-space "
+                            "index is not injective");
     default:
         return PyErr_NoMemory();
     }
@@ -1414,6 +1785,7 @@ PyMODINIT_FUNC PyInit__kernel(void) {
     if (!mod) return nullptr;
     if (PyModule_AddIntConstant(mod, "MAX_SUPPORT", KER_MAX_SUPPORT) < 0 ||
         PyModule_AddIntConstant(mod, "MAX_PARAMS", KER_MAX_PARAMS) < 0 ||
+        PyModule_AddIntConstant(mod, "MAX_CHARGES", KER_MAX_CHARGES) < 0 ||
         PyModule_AddStringConstant(mod, "flint_version", FLINT_VERSION) < 0) {
         Py_DECREF(mod);
         return nullptr;

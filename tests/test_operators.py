@@ -144,3 +144,135 @@ def test_mask_may_not_touch_the_support():
     space = kernel.Space(4, 2)
     with pytest.raises(ValueError):
         kernel.Term.from_map(space, (0, 1), {(0, 1): ((1, 0), 1)}, mask=1 << 1)
+
+
+# --------------------------------------------------------------------------
+# several fermion modes packed into one site
+# --------------------------------------------------------------------------
+#
+# A spinful site holds two modes, and packing them into one d-state site is
+# what lets the support and the Jordan-Wigner string be measured in physical
+# sites rather than in orbitals.  Modes stay ordered (up_0, down_0, up_1, ...),
+# which is the ordering the algebra above already assumes; the part of the
+# string that falls *inside* a packed site is configuration-dependent and
+# lands in the table, exactly as it does for a composite term.
+#
+# What the encodings below differ in is the grading.  |0>, |up>, |up down>,
+# |down> has parity 0, 1, 0, 1 -- the digit modulo two, so the default works.
+# The order anyone would write first, |0>, |up>, |down>, |up down>, does not;
+# and the t-J site |0>, |up>, |down> cannot be made to, since no ordering of
+# three digits makes two of them odd.  Those need the table.
+
+SPINFUL = [(0, 0), (1, 0), (1, 1), (0, 1)]
+SPINFUL_ALT = [(0, 0), (1, 0), (0, 1), (1, 1)]
+TJ = [(0, 0), (1, 0), (0, 1)]
+
+
+def packed_space(local, L, graded=True):
+    parity = [(up + dn) % 2 for up, dn in local]
+    return kernel.Space(L, len(local), parity=parity if graded else None)
+
+
+def packed_digits(local, occ):
+    """Occupations of the 2L modes -> packed digits, or None if unrepresentable."""
+    index = {m: n for n, m in enumerate(local)}
+    pairs = [(occ[2 * k], occ[2 * k + 1]) for k in range(len(occ) // 2)]
+    if any(p not in index for p in pairs):
+        return None
+    return tuple(index[p] for p in pairs)
+
+
+def packed_hop(space, local, i, j, spin):
+    """c+_{i,spin} c_{j,spin} between packed sites, as one term.
+
+    The table is built from support-only states, the mask covers the physical
+    sites strictly between i and j, and configurations whose image leaves the
+    local basis -- double occupancy on a t-J site -- are simply dropped, which
+    is the projection those models are defined with.
+    """
+    ops = (("cd", 2 * i + spin), ("c", 2 * j + spin))
+    support = tuple(sorted((i, j)))
+    mask = sum(1 << k for k in range(space.L) if min(i, j) < k < max(i, j))
+    rule = {}
+    for cfg in itertools.product(range(len(local)), repeat=2):
+        digits = [0] * space.L
+        for b, s in enumerate(support):
+            digits[s] = cfg[b]
+        modes = [x for n in digits for x in local[n]]
+        got = apply_ops(ops, tuple(k for k in range(2 * space.L) if modes[k]))
+        if got is None:
+            continue
+        sign, dest = got
+        end = packed_digits(local, occupations(dest, 2 * space.L))
+        if end is None:
+            continue
+        rule[cfg] = (tuple(end[s] for s in support), sign)
+    return kernel.Term.from_map(space, support, rule, mask=mask)
+
+
+def packed_reference(local, ops, L):
+    """{(dest, src): sign} from the mode algebra, read in packed digits."""
+    out = {}
+    for bits in range(1 << (2 * L)):
+        occ = tuple(k for k in range(2 * L) if bits >> k & 1)
+        src = packed_digits(local, occupations(occ, 2 * L))
+        if src is None:
+            continue
+        got = apply_ops(ops, occ)
+        if got is None:
+            continue
+        sign, dest = got
+        end = packed_digits(local, occupations(dest, 2 * L))
+        if end is not None:
+            out[(end, src)] = sign
+    return out
+
+
+def packed_predicted(space, term, L):
+    out = {}
+    for st in itertools.product(range(space.d), repeat=L):
+        for dest, amp in reference_series.apply_term(space, term, {st: 1}).items():
+            if amp:
+                out[(dest, st)] = amp
+    return out
+
+
+def packed_mismatches(local, L, graded=True):
+    space = packed_space(local, L, graded=graded)
+    bad = []
+    for i, j in itertools.permutations(range(L), 2):
+        for spin in (0, 1):
+            term = packed_hop(space, local, i, j, spin)
+            ops = (("cd", 2 * i + spin), ("c", 2 * j + spin))
+            if (packed_predicted(space, term, L)
+                    != packed_reference(local, ops, L)):
+                bad.append((i, j, spin))
+    return bad
+
+
+@pytest.mark.parametrize("name,local", [("spinful", SPINFUL),
+                                        ("spinful reordered", SPINFUL_ALT),
+                                        ("t-J", TJ)])
+def test_a_packed_site_reproduces_anticommutation(name, local):
+    """Hops between packed sites, against the mode algebra over all of Fock space."""
+    assert packed_mismatches(local, 3) == []
+    assert packed_mismatches(local, 4) == []
+
+
+def test_the_spinful_ordering_grades_itself():
+    """|0>, |up>, |up down>, |down> has parity equal to the digit modulo two.
+
+    That is why it needs no table, and why the string between two spinful sites
+    can stay the popcount it is for spinless fermions.
+    """
+    assert [(up + dn) % 2 for up, dn in SPINFUL] == [n % 2 for n in range(4)]
+    assert packed_mismatches(SPINFUL, 3, graded=False) == []
+
+
+@pytest.mark.parametrize("name,local", [("spinful reordered", SPINFUL_ALT),
+                                        ("t-J", TJ)])
+def test_dropping_the_parity_table_breaks_the_other_orderings(name, local):
+    """The negative control: without it these two are simply the wrong model."""
+    d = len(local)
+    assert [(up + dn) % 2 for up, dn in local] != [n % 2 for n in range(d)]
+    assert packed_mismatches(local, 3, graded=False) != []

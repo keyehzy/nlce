@@ -23,11 +23,17 @@ needs.
 Operators are data.  A term is a support, a table over the support
 configuration, and a parity mask; the matrix element is
 
-    table[config] * (-1)^(parity of the occupations under the mask)
+    table[config] * (-1)^(parity of the local states under the mask)
 
 which is exact for any product of fermionic operators -- the mask is the
 Jordan-Wigner string -- and has a zero mask for bosons and spins.  Build terms
 with `Term.from_map`, which takes the map you would write on paper.
+
+The state space is a `Space`: L sites of local dimension d, with any number of
+additive Abelian charges pinned to a sector and an optional fermionic grading.
+Three things about a local state are kept apart, because they vary
+independently -- which digit it is, what charges it carries, and whether it is
+odd -- and only the first is what the recursion manipulates.
 
 Environment
 -----------
@@ -42,6 +48,7 @@ from nlce.core import _kernel
 
 MAX_SUPPORT = _kernel.MAX_SUPPORT
 MAX_PARAMS = _kernel.MAX_PARAMS
+MAX_CHARGES = _kernel.MAX_CHARGES
 
 MODES = {"auto": 0, "csr": 1, "matrix-free": 2}
 
@@ -50,24 +57,129 @@ def flint_version():
     return _kernel.flint_version
 
 
-class Space:
-    """L sites with local dimension d, optionally at fixed total occupation.
+class Charge:
+    """One additive Abelian quantum number, as an integer table over the sites.
 
-    `n=None` leaves the total unconstrained.  Fixing it is what makes the basis
-    rank into a dense range, so every model that conserves a particle number or
-    magnetization should say so.
+    The sector is the set of states with
+
+        sum_i values[i][s_i] == target      (modulo `modulus`, if given)
+
+    `values` is a length-d table, used at every site, or an L-by-d table for a
+    site-dependent charge.  Site dependence is what makes dipole moments,
+    sublattice imbalances and leg occupations expressible at all:
+
+        Charge("N", N, range(nmax + 1))
+        Charge("dipole", P, [[i * n for n in range(nmax + 1)] for i in range(L)])
+
+    `modulus` makes it a Z_M label rather than an exact integer, so that a
+    Hamiltonian which does not conserve the charge itself -- pairing, a clock
+    model -- can still be confined to a sector.  Its residual costs M slots in
+    the ranking table however large the charge grows.
     """
 
-    def __init__(self, L, d, n=None):
-        if L < 1 or d < 2:
-            raise ValueError("need L >= 1 and d >= 2")
-        self.L = L
-        self.d = d
-        self.n = -1 if n is None else int(n)
+    def __init__(self, name, target, values, modulus=None):
+        self.name = str(name)
+        self.target = int(target)
+        self.modulus = 0 if modulus is None else int(modulus)
+        if self.modulus < 0 or self.modulus == 1:
+            raise ValueError("a modulus must be None or at least 2")
+        self.values = values
+
+    def table(self, L, d):
+        """The L-by-d table, flattened, broadcasting a per-site one."""
+        return _table(self.values, L, d, "charge %s" % self.name)
 
     def __repr__(self):
-        return "Space(L=%d, d=%d, n=%s)" % (
-            self.L, self.d, None if self.n < 0 else self.n)
+        mod = "" if not self.modulus else ", modulus=%d" % self.modulus
+        return "Charge(%r, %d, %r%s)" % (
+            self.name, self.target, self.values, mod)
+
+
+class Space:
+    """L sites of local dimension d, cut down to one symmetry sector.
+
+    A local state is a digit in [0, d).  What it *means* is carried by two
+    separate tables, because they vary independently:
+
+        charges   the additive quantum numbers q_a(i, n) it carries
+        parity    its fermionic grading p(i, n), defaulting to n % 2
+
+    Fixing charges is what makes the basis rank into a dense range, so every
+    model that conserves a particle number, a magnetization or a species
+    population should say so; without any, the space is the full d^L and the
+    index is the plain mixed-radix one.
+
+        Space(L, d, n=N)             the common case: a conserved total
+        Space(L, 4, charges=[        spinful Hubbard on physical sites,
+            Charge("N_up",   Nu, [0, 1, 1, 0]),      |0>, |up>, |up down>, |down>
+            Charge("N_down", Nd, [0, 0, 1, 1])])
+
+    The Hubbard ordering above has parity = digit % 2 already, so it needs no
+    parity table; the t-J site |0>, |up>, |down> does, since no ordering of
+    three digits makes two of them odd.
+    """
+
+    def __init__(self, L, d, n=None, charges=None, parity=None):
+        if L < 1 or d < 2:
+            raise ValueError("need L >= 1 and d >= 2")
+        if n is not None and charges is not None:
+            raise ValueError("give either n or charges, not both")
+        self.L = L
+        self.d = d
+        if n is not None:
+            charges = [Charge("N", n, range(d))]
+        self.charges = list(charges or [])
+        if len(self.charges) > MAX_CHARGES:
+            raise ValueError("at most %d conserved charges" % MAX_CHARGES)
+        self._parity = None if parity is None else _parity_table(L, d, parity)
+
+    def local_parity(self, site, n):
+        """The fermionic grading of digit `n` at `site`."""
+        if self._parity is None:
+            return n & 1
+        return self._parity[site * self.d + n]
+
+    def _raw(self):
+        return (self.L, self.d,
+                [(c.name, c.target, c.modulus, c.table(self.L, self.d))
+                 for c in self.charges],
+                self._parity)
+
+    def __repr__(self):
+        parts = ["L=%d" % self.L, "d=%d" % self.d]
+        if self.charges:
+            parts.append("charges=[%s]" % ", ".join(
+                "%s=%d%s" % (c.name, c.target,
+                             " mod %d" % c.modulus if c.modulus else "")
+                for c in self.charges))
+        if self._parity is not None:
+            parts.append("graded")
+        return "Space(%s)" % ", ".join(parts)
+
+
+def _table(values, L, d, what):
+    """An L-by-d integer table, flattened; a single row is used at every site."""
+    rows = list(values)
+    if rows and hasattr(rows[0], "__len__"):
+        if len(rows) != L:
+            raise ValueError("%s: a site-dependent table needs L = %d rows, "
+                             "got %d" % (what, L, len(rows)))
+        rows = [list(r) for r in rows]
+    else:
+        rows = [list(rows)] * L
+    out = []
+    for row in rows:
+        if len(row) != d:
+            raise ValueError("%s: every row needs d = %d entries" % (what, d))
+        out.extend(int(v) for v in row)
+    return out
+
+
+def _parity_table(L, d, parity):
+    out = _table(parity, L, d, "parity")
+    if any(v not in (0, 1) for v in out):
+        raise ValueError("a local parity must be 0 or 1")
+    return out
 
 
 class Term:
@@ -207,7 +319,7 @@ def _apply_local(space, term, st):
     if not c:
         return None
     for k in range(space.L):
-        if term.mask >> k & 1 and k in st and st[k] % 2:
+        if term.mask >> k & 1 and k in st and space.local_parity(k, st[k]):
             c = -c
     st = dict(st)
     for s in term.support:
@@ -285,7 +397,7 @@ class Problem:
               for st, sign in self.model_space]
 
         blocks, info = _kernel.solve(
-            self.space.L, self.space.d, self.space.n, pert, diag, coup,
+            self.space._raw(), pert, diag, coup,
             (self.ed.numerator, self.ed.denominator), ms, int(order),
             int(maxdeg), MODES[mode], int(prime_bits), int(max_primes),
             float(csr_budget_gb))
@@ -332,7 +444,7 @@ class Problem:
         ref = tuple(int(x) for x in self.model_space[0][0])
 
         energy, values, info = _kernel.expectations(
-            self.space.L, self.space.d, self.space.n, pert, pert_t, diag, coup,
+            self.space._raw(), pert, pert_t, diag, coup,
             (self.ed.numerator, self.ed.denominator), ref, chains, int(order),
             MODES[mode], int(prime_bits), int(max_primes), float(csr_budget_gb))
 
