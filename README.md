@@ -1,15 +1,21 @@
 # nlce
 
-A linked-cluster (series expansion) library, and a study of the frustrated
-triangular Bose-Hubbard model built on top of it.
+A linked-cluster (series expansion) library, and two studies built on top of it.
 
     src/nlce/                  the library: clusters, expansion, series analysis
-    studies/triangular/        one worked study: observables, results, reports
+    studies/triangular/        the frustrated triangular Bose-Hubbard model
+    studies/kitaev/            Kitaev's honeycomb at strong J_z -> the toric code
 
 The split is the point. The library knows about lattices, clusters, graph
 classes and cumulants, and nothing about any Hamiltonian, order parameter or
 lattice in particular. A study supplies the physics as plug-ins and owns its
 own data and command.
+
+The two studies use different parts of it, which is the other half of the
+point. The triangular one is the full linked-cluster pipeline: many clusters,
+cumulants, an assembly onto the lattice. The Kitaev one never touches
+`nlce/expansion` at all -- it is a single degenerate cluster handed to the
+series engine, and it needed no change to the engine to run.
 
 ## Install
 
@@ -22,10 +28,11 @@ it.
 
 Set `FLINT_DIR` if it lives somewhere pkg-config will not find.
 
-Two commands land on your path:
+Three commands land on your path:
 
-    nlce      # the library: cluster bookkeeping
-    tri-bh    # the study: run, report and plot the triangular model
+    nlce       # the library: cluster bookkeeping
+    tri-bh     # a study: run, report and plot the triangular model
+    kitaev-tc  # a study: the strong-J_z effective Hamiltonian and its checks
 
 ## The library
 
@@ -121,24 +128,44 @@ model. `NLCE_KERNEL_CSR_GB` (default 4) caps the stored hop graph, above which
 the solve regenerates it per prime instead. `bench/README.md` has the
 measurements the design came from.
 
-## The study
+## The studies
 
-See [studies/triangular/README.md](studies/triangular/README.md). In short:
+**Triangular Bose-Hubbard**, the full linked-cluster pipeline. See
+[studies/triangular/README.md](studies/triangular/README.md). In short:
 
     tri-bh run gap --kind site --size 10
     tri-bh report summary --kind site --size 10
     tri-bh figures --kind bond --size 8
 
+**Kitaev's honeycomb at strong J_z**, one degenerate cluster carried to high
+order. See [studies/kitaev/README.md](studies/kitaev/README.md). The engine is
+handed spins, a diagonal and two perturbations as local tables of integers, and
+told nothing about fluxes, anyons or toric codes; what comes back at fourth
+order is Kitaev's
+
+    -(J_x^2 J_y^2 / 16 |J_z|^3) sum_p Q_p
+
+which is the toric-code Hamiltonian. It is the `m > 1` shape of the engine --
+a degenerate Bloch effective Hamiltonian rather than an energy series -- and
+the whole study runs in a few seconds, so nothing is stored.
+
+    kitaev-tc heff plaquette
+    kitaev-tc flux plaquette
+    kitaev-tc check plaquette
+    kitaev-tc report
+
 ## Tests
 
-    pytest              # ~18 s, library and study
+    pytest              # ~11 s, library and both studies
     pytest -m slow      # adds the full order-8 enumerations
 
 Library tests use a toy observable and toy models, so what they check is the
 library's own bookkeeping and the engine's arithmetic rather than any
-particular physics. The physics is tested in the study, against Elstner &
-Monien's published coefficients, an exact Hellmann-Feynman identity, and
-bond/site cross-agreement.
+particular physics. The physics is tested in the studies: the triangular one
+against Elstner & Monien's published coefficients, an exact Hellmann-Feynman
+identity and bond/site cross-agreement; the Kitaev one against Kitaev's
+coefficient, against the projection of the model's exact conserved flux, and
+against dense diagonalisation of the same patch.
 
 ## License
 
