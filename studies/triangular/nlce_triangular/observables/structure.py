@@ -9,7 +9,7 @@ displacements it gives S(r), and its cosine transform is S(q).
 from fractions import Fraction as F
 
 from nlce.core.graphs import edges_from_cert
-from nlce.core.pt import Cluster
+from nlce_triangular.pt import Cluster
 from nlce.expansion.cumulant import TableShape
 from nlce.expansion.engine import Observable
 from nlce_triangular.observables.fourier import cos_transform_exact

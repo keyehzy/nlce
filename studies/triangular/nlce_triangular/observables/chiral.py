@@ -24,7 +24,7 @@ lives in `nlce_triangular.current`.
 from fractions import Fraction as F
 
 from nlce.core.graphs import edges_from_cert
-from nlce.core.pt import Cluster, series_inverse, series_mul
+from nlce_triangular.pt import Cluster, series_inverse, series_mul
 from nlce.expansion.cumulant import SeriesShape
 from nlce.expansion.engine import Observable
 from nlce_triangular.current import CHIRAL

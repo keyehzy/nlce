@@ -1,6 +1,6 @@
 """Python baseline for the PT benchmark: the ground-state recursion alone.
 
-Runs the same recursion as `nlce.core.pt.gs_series` over the same BFS-ordered
+Runs the same recursion as `nlce_triangular.pt.gs_series` over the same BFS-ordered
 basis the C++ benchmark uses, so the two differ in language and arithmetic and
 in nothing else.  The rational type is a parameter: `fraction` is the status
 quo, `gmpy2` swaps in GMP-backed rationals without changing anything else, and
@@ -17,7 +17,7 @@ import os
 import time
 from fractions import Fraction
 
-from nlce.core.pt import Cluster
+from nlce_triangular.pt import Cluster
 
 
 def load_cluster(s, path=None):
@@ -182,7 +182,8 @@ def reference(nv, edges, order, v):
     Since the kernel was ported this is the library's compiled multimodular
     solve rather than a Python recursion, so it is no longer an independent
     check on its own; `gs_profile` over Fraction is the independent one, and
-    `tests/reference_pt.py` is what the library itself is validated against.
+    `studies/triangular/tests/reference_pt.py` is what the study is
+    validated against.
     """
     return Cluster(nv, edges, v=Fraction(v)).gs_series(order)
 
@@ -195,7 +196,7 @@ def main():
     ap.add_argument("--rational", default="fraction",
                     choices=["fraction", "gmpy2"])
     ap.add_argument("--check", action="store_true",
-                    help="also run nlce.core.pt.gs_series and compare")
+                    help="also run nlce_triangular.pt.gs_series and compare")
     ap.add_argument("--json")
     a = ap.parse_args()
 
@@ -217,7 +218,7 @@ def main():
     if a.check:
         ref = reference(nv, edges, a.order, v)
         ok = all(Fraction(E[k]) == ref[k] for k in range(a.order + 1))
-        print("matches nlce.core.pt.gs_series: %s" % ok)
+        print("matches nlce_triangular.pt.gs_series: %s" % ok)
         if not ok:
             raise SystemExit(1)
 

@@ -6,7 +6,7 @@ every state and every order.  It is the definition the compiled kernel is
 checked against, and it is only that -- it is two orders of magnitude too slow
 to run an expansion with, which is why it is here and not in `nlce.core`.
 
-It is deliberately independent of `nlce.core.pt`: a reference that shares the
+It is deliberately independent of `nlce_triangular.pt`: a reference that shares the
 hopping and the resolvent with the code under test agrees with it for the wrong
 reason.  Only the sign and normalisation conventions are shared, and those are
 stated in `nlce/core/pt.py`.

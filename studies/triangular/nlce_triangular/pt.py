@@ -23,13 +23,70 @@ which is an integer.  Similarity transformations leave every energy series
 invariant, and D is a multiple of the identity on each degenerate manifold we
 use (all one-doublon states have prod n_i! = 2; all one-holon states have 1),
 so the effective Hamiltonians are unchanged as well.
+
+WHERE THE WORK HAPPENS.  The ground-state, effective-Hamiltonian and
+multi-parameter series are evaluated by `nlce.core.kernel`, which knows no
+physics at all: this module hands it the model as data -- a state space, the
+diagonal energy as couplings times integer channels, and the hopping as local
+terms -- and gets exact rational series back.  The one-body correlations below
+are still Python, because they contract a left and a right eigenvector series
+rather than reading a block off the recursion, and the engine does not expose
+that yet.
 """
 
 from fractions import Fraction as F
 
-from nlce.core import ptkernel
+from nlce.core import kernel
 
 ZERO = F(0)
+
+
+# --------------------------------------------------------------------------
+# the model, as data for the engine
+# --------------------------------------------------------------------------
+
+def _space(L, N):
+    """L sites at total occupation N; nothing can pile deeper than N.
+
+    The floor of 2 is for the empty hole sector of a one-site cluster, where
+    N = 0 leaves a single state and a local dimension of one.
+    """
+    return kernel.Space(L, max(2, N + 1), n=N)
+
+
+def _hop_terms(space, bonds, weights=None):
+    """sum_<ij> [ w_ij b^dag_i b_j + w_ji b^dag_j b_i ], one term per direction.
+
+    The transformed matrix element for moving a boson j -> i is n_j, the source
+    occupation in the source state, so each direction is a table over the two
+    sites and nothing else.  Masks are zero: bosons carry no exchange sign.
+    """
+    d = space.d
+    out = []
+    for b, (i, j) in enumerate(bonds):
+        wij, wji = (1, 1) if weights is None else weights[b]
+        if wij:
+            out.append(kernel.Term.from_map(
+                space, (i, j), {(a, c): ((a + 1, c - 1), wij * c)
+                                for a in range(d - 1) for c in range(1, d)}))
+        if wji:
+            out.append(kernel.Term.from_map(
+                space, (i, j), {(a, c): ((a - 1, c + 1), wji * a)
+                                for a in range(1, d) for c in range(d - 1)}))
+    return out
+
+
+def _diagonal(space, bonds, v):
+    """H0 as rational couplings times integer-valued channels."""
+    d = space.d
+    onsite = [kernel.Term.from_map(
+        space, (i,), {(n,): ((n,), n * (n - 1) // 2) for n in range(d)})
+        for i in range(space.L)]
+    nn = [kernel.Term.from_map(
+        space, (i, j), {(a, b): ((a, b), (a - 1) * (b - 1))
+                        for a in range(d) for b in range(d)})
+        for i, j in bonds]
+    return [(F(1), onsite), (F(v), nn)]
 
 
 # --------------------------------------------------------------------------
@@ -145,83 +202,41 @@ class Cluster:
 
         `extra` is an optional list of (parameter_degree, weights) describing
         additional perturbations; see gs_series_multi for the general case.
-
-        Computed by the multimodular kernel; see `nlce.core.ptkernel`.  The
-        cluster must be within its range -- at most 15 sites, and no truncated
-        nmax, which no expansion in this library produces.
         """
+        return self.gs_series_multi(order, [])[()]
+
+    def _problem(self, extras, N=None, ed=0, model_space=None):
+        """This cluster as a `kernel.Problem`."""
         if self.nmax < self.L:
             raise ValueError(
-                "gs_series needs the full occupation basis, but this cluster "
-                "truncates it at nmax=%d < L=%d" % (self.nmax, self.L))
-        return ptkernel.gs_series(self.L, self.bonds, order, self.v)
+                "the kernel carries the full occupation basis, but this "
+                "cluster truncates it at nmax=%d < L=%d" % (self.nmax, self.L))
+        N = self.L if N is None else N
+        sp = _space(self.L, N)
+        pert = [_hop_terms(sp, self.bonds)]
+        pert += [_hop_terms(sp, self.bonds, weights=w) for w in extras]
+        if model_space is None:
+            model_space = [((1,) * self.L, 1)]
+        return kernel.Problem(sp, pert, diagonal=_diagonal(sp, self.bonds, self.v),
+                              ed=ed, model_space=model_space)
 
     def gs_series_multi(self, order, extras, maxdeg=None):
         """Multi-parameter RS series for the Mott ground-state energy.
 
         Perturbation:  x*T + sum_k g_k * A_k
-        where A_k = self.apply_hop(., weights=extras[k]).
+        where A_k is the hopping reweighted by extras[k], one (w_ij, w_ji) pair
+        per bond of this cluster.
 
         Returns dict {(m_1,...,m_K): [c_0..c_order]} where the key gives the
         powers of g_1..g_K and the list the coefficients of x^n.
-        Truncated at total g-degree `maxdeg` (default 2).
+        Truncated at total g-degree `maxdeg` (default 2).  By Hellmann-Feynman
+        the g^1 coefficients are expectation values and the g^2 coefficients
+        susceptibilities.
         """
         K = len(extras)
         if maxdeg is None:
             maxdeg = 2 if K else 0
-        ref = tuple([1] * self.L)
-        ED = F(0)  # Mott reference energy is 0 in these units
-        P = {ref}
-
-        # multi-index over (x-order, g-degrees)
-        def keys():
-            # all (n, mult) with n<=order, sum(mult)<=maxdeg
-            for n in range(order + 1):
-                for m in _multi(K, maxdeg):
-                    yield (n, m)
-
-        psi = {}   # (n, m) -> vector
-        E = {}     # (n, m) -> Fraction
-        psi[(0, (0,) * K)] = {ref: F(1)}
-        E[(0, (0,) * K)] = F(0)
-
-        allkeys = sorted(keys(), key=lambda km: (km[0] + sum(km[1]), km[0]))
-        for (n, m) in allkeys:
-            if (n, m) == (0, (0,) * K):
-                continue
-            # collect  V_a |psi_{key - a}>  over the elementary perturbations
-            acc = {}
-            if n >= 1 and (n - 1, m) in psi:
-                vadd(acc, self.apply_hop(psi[(n - 1, m)]))
-            for k in range(K):
-                if m[k] >= 1:
-                    mm = list(m)
-                    mm[k] -= 1
-                    mm = tuple(mm)
-                    if (n, mm) in psi:
-                        vadd(acc, self.apply_hop(psi[(n, mm)], weights=extras[k]))
-            # energy coefficient
-            E[(n, m)] = acc.get(ref, ZERO)
-            # subtract  sum_{lower} E_key' |psi_{key-key'}>
-            for (n2, m2), e2 in list(E.items()):
-                if e2 == 0:
-                    continue
-                if (n2, m2) == (0, (0,) * K):
-                    continue
-                n3 = n - n2
-                m3 = tuple(m[k] - m2[k] for k in range(K))
-                if n3 < 0 or any(z < 0 for z in m3):
-                    continue
-                if (n3, m3) == (n, m):
-                    continue
-                if (n3, m3) in psi:
-                    vadd(acc, psi[(n3, m3)], -e2)
-            psi[(n, m)] = self.resolvent(acc, ED, P)
-
-        out = {}
-        for m in _multi(K, maxdeg):
-            out[m] = [E.get((n, m), ZERO) for n in range(order + 1)]
-        return out
+        return kernel.energy_series(self._problem(extras), order, maxdeg=maxdeg)
 
     # =====================================================================
     # degenerate (Bloch) effective Hamiltonian for 1 particle / 1 hole
@@ -238,47 +253,22 @@ class Cluster:
         H_eff - E_Mott(cluster) * 1  restricted to the degenerate manifold.
         (The E_Mott subtraction is applied here, as required by the linked
         cluster theorem, cf. Gelfand 1996.)
+
+        The manifold is the model space of a degenerate Bloch problem, which is
+        what the engine solves with m > 1; the two sectors differ only in the
+        filling, the model states and E_D.
         """
         L = self.L
-        if sector == +1:
-            def ref_state(j):
-                s = [1] * L
-                s[j] = 2
-                return tuple(s)
-            ED = F(1)
-        else:
-            def ref_state(j):
-                s = [1] * L
-                s[j] = 0
-                return tuple(s)
-            ED = F(0)
-
-        P = {ref_state(j): j for j in range(L)}
-        Pset = set(P)
-
-        # psi[j][k] = k-th order vector of the state starting from site j
-        psi = [[{ref_state(j): F(1)}] for j in range(L)]
-        h = [[[F(0)] * (order + 1) for _ in range(L)] for _ in range(L)]
+        ED = F(1) if sector == +1 else F(0)
+        model = []
         for j in range(L):
-            h[j][j][0] = ED
-
-        for k in range(1, order + 1):
-            newpsi = []
-            for j in range(L):
-                acc = self.apply_hop(psi[j][k - 1])
-                # energy (block) coefficients
-                for st, amp in acc.items():
-                    if st in Pset:
-                        h[P[st]][j][k] = amp
-                # subtract sum_{m=1}^{k-1} sum_i |psi_i^{(k-m)}> h^{(m)}_{ij}
-                for m in range(1, k):
-                    for i in range(L):
-                        c = h[i][j][m]
-                        if c:
-                            vadd(acc, psi[i][k - m], -c)
-                newpsi.append(self.resolvent(acc, ED, Pset))
-            for j in range(L):
-                psi[j].append(newpsi[j])
+            st = [1] * L
+            st[j] = 1 + sector
+            model.append((tuple(st), 1))
+        pr = self._problem([], N=L + sector, ed=ED, model_space=model)
+        blocks = pr.solve(order)
+        h = [[[blocks[(k,)][u][w] for k in range(order + 1)] for w in range(L)]
+             for u in range(L)]
 
         # subtract the cluster Mott ground-state energy from the diagonal
         emott = self.gs_series(order)
@@ -286,7 +276,6 @@ class Cluster:
             for k in range(order + 1):
                 h[j][j][k] -= emott[k]
         return h
-
 
     # =====================================================================
     # equal-time one-body correlations  < b^dag_u b_w + b^dag_w b_u >

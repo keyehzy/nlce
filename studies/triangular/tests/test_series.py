@@ -15,7 +15,7 @@ import pytest
 
 from nlce.core.graphs import edges_from_cert
 from nlce.core.lattice import TRIANGULAR
-from nlce.core.pt import Cluster
+from nlce_triangular.pt import Cluster
 from nlce.expansion import geometry
 from nlce.expansion.classify import PLAIN
 from nlce.expansion.clusters import BOND, SITE

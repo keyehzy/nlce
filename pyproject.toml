@@ -30,7 +30,7 @@ where = ["src", "studies/triangular"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "studies/triangular/tests"]
-pythonpath = ["src", "studies/triangular", "tests"]
+pythonpath = ["src", "studies/triangular", "tests", "studies/triangular/tests"]
 # the full order-8 enumerations take minutes; run them with `pytest -m slow`
 addopts = "-m 'not slow'"
 markers = ["slow: long enumerations, excluded from the default run"]

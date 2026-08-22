@@ -55,23 +55,45 @@ Environment: `NLCE_CACHE` (geometry and per-class PT caches, default
 `NLCE_CHECKPOINT_EVERY`, `NLCE_REQUIRE_GEOMETRY`. The older `LCE_*` spellings
 are still honoured.
 
-### The PT kernel
+### The series engine
 
-The Mott ground-state series is exact rational arithmetic, and past about
-eleven sites that is the entire cost of a run: the coefficients reach hundreds
-of bits and every state amplitude carries them. `nlce/core/_ptkernel.cpp` runs
-the same recursion modulo a sequence of word-sized primes and lifts the result
-back to Q by CRT and rational reconstruction -- ~150x faster at eleven sites,
-for the identical Fractions.
+Per-cluster perturbation theory is where a run spends its time, and in exact
+rational arithmetic it is unaffordable: the coefficients reach hundreds of bits
+by order 14 and every state amplitude carries them. `nlce/core/_kernel.cpp`
+solves the recursion modulo a sequence of word-sized primes and lifts the result
+back to Q by CRT and rational reconstruction -- around 100x faster, for the
+identical Fractions.
 
-It is a compiled extension, built at install time, and there is no fallback:
-`Cluster.gs_series` is the kernel. The Python recursion it replaced is a
-reference implementation now, in `tests/reference_pt.py`, where its only job is
-to say what the right answer is.
+It knows no physics, in keeping with the rest of the library. A model hands it
 
-Clusters are limited to 15 sites, which is what four-bit occupations allow and
-what an order-14 site expansion needs; past that the kernel raises rather than
-truncating. `NLCE_PT_CSR_GB` (default 4) caps the stored hop graph, above which
+| | |
+|---|---|
+| a state space | `L` sites, local dimension `d`, optionally a conserved total |
+| a diagonal | rational couplings times integer-valued operators |
+| perturbations | `V_0 .. V_{K-1}`, the expansion running in `g_0 .. g_{K-1}` |
+| a model space | `m` vectors, and the energy `E_D` they are degenerate at |
+
+and gets back the block series `h[i][j][key]`. That covers the three shapes an
+expansion needs: `m = 1, K = 1` is a ground-state energy series, `m > 1` is a
+degenerate Bloch effective Hamiltonian, and `K > 1` gives expectation values and
+susceptibilities by Hellmann-Feynman.
+
+Operators are **data**, not callbacks -- a callback per matrix element would
+give back everything the modular arithmetic wins. Each term is a support, a
+table over the support configuration, and a parity mask:
+
+    element = table[config] * (-1)^(parity of the occupations under the mask)
+
+That factorization is exact for any product of fermionic operators, where the
+mask is the Jordan-Wigner string, and the mask is zero for bosons and spins. So
+the three differ only in the mask and the local dimension.
+`tests/test_operators.py` checks the fermionic case against explicit
+anticommutation; `tests/test_kernel.py` runs bosons, spins and fermions against
+`tests/reference_series.py`, the same recursion in exact rationals.
+
+The extension is built at install time and there is no fallback. See
+`nlce/core/kernel.py` for the API and `nlce_triangular/pt.py` for a worked
+model. `NLCE_KERNEL_CSR_GB` (default 4) caps the stored hop graph, above which
 the solve regenerates it per prime instead. `bench/README.md` has the
 measurements the design came from.
 
@@ -88,10 +110,11 @@ See [studies/triangular/README.md](studies/triangular/README.md). In short:
     pytest              # ~18 s, library and study
     pytest -m slow      # adds the full order-8 enumerations
 
-Library tests use a toy observable, so what they check is the library's own
-bookkeeping rather than some model's perturbation theory. The physics is
-tested in the study, against Elstner & Monien's published coefficients, an
-exact Hellmann-Feynman identity, and bond/site cross-agreement.
+Library tests use a toy observable and toy models, so what they check is the
+library's own bookkeeping and the engine's arithmetic rather than any
+particular physics. The physics is tested in the study, against Elstner &
+Monien's published coefficients, an exact Hellmann-Feynman identity, and
+bond/site cross-agreement.
 
 ## License
 

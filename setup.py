@@ -67,13 +67,14 @@ include_dirs, library_dirs = flint_paths()
 setup(
     ext_modules=[
         Extension(
-            "nlce.core._ptkernel",
-            sources=["src/nlce/core/_ptkernel.cpp"],
+            "nlce.core.%s" % name,
+            sources=["src/nlce/core/%s.cpp" % name],
             include_dirs=include_dirs,
             library_dirs=library_dirs,
             runtime_library_dirs=library_dirs if sys.platform != "win32" else [],
             libraries=["flint"],
             extra_compile_args=["-O3", "-std=c++17"],
         )
+        for name in ("_kernel",)
     ],
 )

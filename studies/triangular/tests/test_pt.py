@@ -10,7 +10,7 @@ from fractions import Fraction as F
 
 import pytest
 
-from nlce.core.pt import Cluster
+from nlce_triangular.pt import Cluster
 
 
 def chain(nbonds, v=0):
@@ -78,7 +78,7 @@ def test_interaction_enters_only_the_denominator():
 
 
 def test_series_helpers_are_inverse():
-    from nlce.core.pt import series_inverse, series_mul
+    from nlce_triangular.pt import series_inverse, series_mul
     a = [F(1), F(2), F(-3), F(5)]
     prod = series_mul(a, series_inverse(a, 3), 3)
     assert prod == [F(1), F(0), F(0), F(0)]

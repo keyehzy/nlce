@@ -60,7 +60,7 @@ def main():
               flush=True)
         fails += bool(bad)
 
-    print("\n%d/%d cases agree with nlce.core.pt.gs_series"
+    print("\n%d/%d cases agree with nlce_triangular.pt.gs_series"
           % (len(CASES) - fails, len(CASES)))
     return 1 if fails else 0
 
